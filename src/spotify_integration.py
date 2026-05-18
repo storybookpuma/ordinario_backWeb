@@ -31,7 +31,7 @@ def get_valid_spotify_token(user_email, users_repository):
     try:
         user = users_repository.find_by_email(user_email)
         if not user:
-            logger.error("Usuario con email %s no encontrado en la base de datos.", user_email)
+            logger.error("Spotify user not found in database.")
             return None
 
         token_info = {
@@ -41,11 +41,11 @@ def get_valid_spotify_token(user_email, users_repository):
         }
 
         if not token_info['access_token']:
-            logger.error("Token de acceso no encontrado para %s.", user_email)
+            logger.error("Spotify access token not found for user.")
             return None
 
         if token_info['expires_at'] - int(time.time()) < 60:
-            logger.info("Intentando refrescar token de Spotify para %s.", user_email)
+            logger.info("Attempting to refresh Spotify token.")
             sp_oauth = create_spotify_oauth(user_email)
             try:
                 token_info = sp_oauth.refresh_access_token(token_info['refresh_token'])
@@ -57,15 +57,15 @@ def get_valid_spotify_token(user_email, users_repository):
                         'spotify_token_expires_at': token_info['expires_at']
                     }}
                 )
-                logger.info("Token de Spotify actualizado para %s.", user_email)
+                logger.info("Spotify token refreshed.")
             except Exception as e:
-                logger.error("Error al refrescar el token de Spotify: %s", e)
+                logger.error("Error refreshing Spotify token.")
                 return None
 
         return token_info['access_token']
 
-    except Exception as e:
-        logger.error("Error en get_valid_spotify_token: %s", e)
+    except Exception:
+        logger.exception("Error en get_valid_spotify_token")
         return None
 
 def verify_entity_exists(entity_type, entity_id, sp):

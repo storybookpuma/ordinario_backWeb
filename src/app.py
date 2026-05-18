@@ -78,7 +78,11 @@ def is_allowed_frontend_return_url(return_url):
     if not return_url:
         return False
 
-    return return_url.startswith(("frontsb://", "exp://", "exps://"))
+    if return_url.startswith("frontsb://"):
+        return True
+    if not app.config["IS_PRODUCTION"] and return_url.startswith(("exp://", "exps://")):
+        return True
+    return False
 
 
 def build_frontend_redirect_url(return_url, params):
@@ -89,6 +93,11 @@ def build_frontend_redirect_url(return_url, params):
 
 def create_session_token(email):
     return create_access_token(identity=email, expires_delta=timedelta(days=30))
+
+
+def validate_password_strength(password):
+    if len(password) < 8:
+        raise ValidationError({"password": ["Debe tener al menos 8 caracteres."]})
 
 
 def create_spotify_exchange_code(email):
@@ -244,6 +253,7 @@ def register():
     email = get_string_field(data, 'email', max_length=120).lower()
     password = get_string_field(data, 'password', max_length=128)
     user_schema.load({"username": username, "email": email, "password": password})
+    validate_password_strength(password)
 
     # Verificar si el usuario ya existe
     existing_user = users_repository.find_by_email(email)
@@ -317,8 +327,9 @@ def auth_spotify():
         return redirect(auth_url)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    except RuntimeError as e:
-        return jsonify({"error": str(e)}), 503
+    except RuntimeError:
+        logger.exception("Spotify OAuth is not configured")
+        return jsonify({"error": "Spotify no está disponible en este momento."}), 503
 
 # Endpoint para manejar el callback de Spotify
 @app.route('/callback')
@@ -355,8 +366,9 @@ def spotify_callback():
         redirect_url = build_frontend_redirect_url(return_url, {"spotify_code": exchange_code})
         return redirect(redirect_url)
 
-    except Exception as e:
-        return jsonify({"error": f"Error en el callback de Spotify: {str(e)}"}), 400
+    except Exception:
+        logger.exception("Error en el callback de Spotify")
+        return jsonify({"error": "No se pudo completar la conexión con Spotify."}), 400
 
 
 @app.route('/auth/spotify/exchange', methods=['POST'])
@@ -1727,4 +1739,4 @@ def activity_feed():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=not app.config["IS_PRODUCTION"])

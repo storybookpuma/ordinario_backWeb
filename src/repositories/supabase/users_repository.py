@@ -38,11 +38,11 @@ class SupabaseUsersRepository:
         return InsertOneResult(created_user["id"] if created_user else None)
 
     def update_by_email(self, email, update):
-        payload = self._mongo_update_to_payload(update)
+        payload = self._update_to_payload(update)
         return self.client.update(self.table, {"email": email}, payload)
 
     def update_by_id(self, user_id, update):
-        payload = self._mongo_update_to_payload(update)
+        payload = self._update_to_payload(update)
         return self.client.update(self.table, {"id": str(user_id)}, payload)
 
     def add_to_set_by_id(self, user_id, field, value):
@@ -119,7 +119,7 @@ class SupabaseUsersRepository:
         rows = self.client.select(self.follows_table, follower_id=str(user_id), columns="following_id")
         return [row["following_id"] for row in rows]
 
-    def _mongo_update_to_payload(self, update):
+    def _update_to_payload(self, update):
         if "$set" not in update:
             raise NotImplementedError("Only $set updates are supported by SupabaseUsersRepository.")
 

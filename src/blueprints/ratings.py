@@ -65,26 +65,26 @@ def rate_entity():
         data = get_json_body()
         entity_type, entity_id, rating, name, image, artist = _validate_rating_payload(data)
 
-        logger.info(f"rate_entity: entity_type={entity_type}, entity_id={entity_id}, rating={rating}")
+        logger.info("rate_entity request received")
 
         repos = _get_repos()
         user_email = get_jwt_identity()
         user = repos.users.find_by_email(user_email)
         if not user:
-            logger.warning(f"User not found: {user_email}")
+            logger.warning("User not found while rating entity")
             return jsonify({"message": "Usuario no encontrado."}), 404
 
         user_id = user["_id"]
         existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)
         if existing:
-            logger.info(f"Usuario {user_email} ya ha calificado la entidad {entity_id}")
+            logger.info("User already rated entity")
             return jsonify({"message": "Ya has calificado esta entidad."}), 400
 
         repos.ratings.create(entity_type, entity_id, user_id, rating, name=name, image=image, artist=artist)
         _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="create")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id)
-        logger.info(f"Entidad {entity_id} averageRating={summary['averageRating']}, ratingCount={summary['ratingCount']}")
+        logger.info("Rating summary recalculated")
         return jsonify({
             "message": "Calificación añadida correctamente.",
             "averageRating": summary["averageRating"],
@@ -183,27 +183,27 @@ def get_user_rating():
     entity_type = request.args.get("entityType", "").strip()
     entity_id = request.args.get("entityId", "").strip()
 
-    logger.info(f"get_user_rating: entity_type={entity_type}, entity_id={entity_id}")
+    logger.info("get_user_rating request received")
 
     if not entity_type or not entity_id:
         logger.warning("Missing parameters in get_user_rating request.")
         return jsonify({"message": "Todos los parámetros son obligatorios."}), 400
 
     if entity_type not in ("song", "album", "artist"):
-        logger.warning(f"Invalid entityType: {entity_type}")
+        logger.warning("Invalid entityType in get_user_rating request")
         return jsonify({"message": "Tipo de entidad inválido."}), 400
 
     repos = _get_repos()
     user_email = get_jwt_identity()
     user = repos.users.find_by_email(user_email)
     if not user:
-        logger.warning(f"User not found: {user_email}")
+        logger.warning("User not found in get_user_rating request")
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     user_id = user["_id"]
     existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)
     if existing:
-        logger.info(f"Calificación encontrada: {existing['rating']}")
+        logger.info("User rating found")
         return jsonify({"rating": existing["rating"]}), 200
     else:
         logger.info("No se encontró calificación existente.")

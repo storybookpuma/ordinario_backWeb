@@ -136,13 +136,13 @@ def delete_comment(entity_type, entity_id, comment_id):
 @jwt_required()
 def get_comments(entity_type, entity_id):
     try:
-        current_app.logger.info(f"Solicitud para obtener comentarios: entity_type={entity_type}, entity_id={entity_id}")
+        current_app.logger.info("Comment list request received")
         validate_entity_type(entity_type)
         repos = _get_repos()
 
         entity_obj_id = _resolve_entity_read(entity_type, entity_id)
         if entity_obj_id is None:
-            current_app.logger.warning(f"ID de entidad inválido: {entity_id}")
+            current_app.logger.warning("Invalid entity ID in comment list request")
             return jsonify({"message": "ID de entidad inválido."}), 400
 
         page = get_int_arg("page", 1, minimum=1)
@@ -155,7 +155,7 @@ def get_comments(entity_type, entity_id):
             try:
                 comments.append(serialize_public_comment(comment, entity_type))
             except Exception:
-                current_app.logger.error(f"Error al procesar el comentario {comment.get('_id')}")
+                current_app.logger.error("Error al procesar un comentario")
                 return internal_error("Error al procesar un comentario.")
 
         author_ratings = _get_author_ratings(repos, entity_type, entity_id)
@@ -170,7 +170,7 @@ def get_comments(entity_type, entity_id):
         total_comments = repos.comments.count_for_entity(entity_type, entity_obj_id)
         total_pages = (total_comments + limit - 1) // limit
 
-        current_app.logger.info(f"Comentarios obtenidos: {len(comments)} para la página {page}")
+        current_app.logger.info("Comments fetched")
         return jsonify({
             "comments": comments,
             "pagination": {
@@ -204,7 +204,7 @@ def get_replies(entity_type, entity_id, comment_id):
             try:
                 replies.append(serialize_public_comment(reply, entity_type))
             except Exception:
-                current_app.logger.error(f"Error al procesar reply {reply.get('_id')}")
+                current_app.logger.error("Error al procesar reply")
 
         author_ratings = _get_author_ratings(repos, entity_type, entity_id)
         for reply in replies:

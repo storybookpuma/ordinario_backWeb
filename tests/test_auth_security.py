@@ -52,6 +52,18 @@ class AuthSecurityTests(unittest.TestCase):
 
         self.assertIsNone(return_url)
 
+    def test_spotify_return_url_allows_expo_only_outside_production(self):
+        original_is_production = self.app_module.app.config["IS_PRODUCTION"]
+        try:
+            self.app_module.app.config["IS_PRODUCTION"] = False
+            self.assertTrue(self.app_module.is_allowed_frontend_return_url("exp://localhost:8081/login"))
+
+            self.app_module.app.config["IS_PRODUCTION"] = True
+            self.assertFalse(self.app_module.is_allowed_frontend_return_url("exp://localhost:8081/login"))
+            self.assertTrue(self.app_module.is_allowed_frontend_return_url("frontsb://login"))
+        finally:
+            self.app_module.app.config["IS_PRODUCTION"] = original_is_production
+
     def test_spotify_exchange_code_is_short_lived(self):
         with self.app_module.app.app_context():
             code = self.app_module.create_spotify_exchange_code("user@example.com")
