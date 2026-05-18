@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
 import logging
@@ -11,8 +11,24 @@ bp = Blueprint("social", __name__)
 
 
 def _get_repos():
-    from flask import current_app
     return current_app.extensions["repositories"]
+
+
+def _invalidate_social_caches(email, user_id, target_id=None):
+    cache = current_app.extensions.get("cache")
+    if not cache:
+        return
+    cache.delete(f"session_user:{email}")
+    cache.delete(f"basic_user:{email}")
+    cache.delete_prefix("home:feed:")
+    cache.delete(f"profile_details:{user_id}")
+    if target_id:
+        cache.delete(f"profile_details:{target_id}")
+
+
+def _find_basic_user(repos, email):
+    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    return finder(email)
 
 
 @bp.route("/follow_user", methods=["POST"])
@@ -22,7 +38,7 @@ def follow_user():
     try:
         repos = _get_repos()
         current_user_email = get_jwt_identity()
-        current_user = repos.users.find_by_email(current_user_email)
+        current_user = _find_basic_user(repos, current_user_email)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
@@ -36,6 +52,7 @@ def follow_user():
         current_user_id = current_user["_id"]
         repos.users.add_to_set_by_id(target_user["_id"], "followers", str(current_user_id))
         repos.users.add_to_set_by_id(current_user_id, "following", str(target_user["_id"]))
+        _invalidate_social_caches(current_user_email, current_user_id, target_user["_id"])
 
         return jsonify({"message": "Usuario seguido exitosamente"}), 200
 
@@ -53,7 +70,7 @@ def unfollow_user():
     try:
         repos = _get_repos()
         current_user_email = get_jwt_identity()
-        current_user = repos.users.find_by_email(current_user_email)
+        current_user = _find_basic_user(repos, current_user_email)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
@@ -67,6 +84,7 @@ def unfollow_user():
         current_user_id = current_user["_id"]
         repos.users.pull_by_id(target_user["_id"], "followers", str(current_user_id))
         repos.users.pull_by_id(current_user_id, "following", str(target_user["_id"]))
+        _invalidate_social_caches(current_user_email, current_user_id, target_user["_id"])
 
         return jsonify({"message": "Usuario dejado de seguir exitosamente"}), 200
 
@@ -82,7 +100,7 @@ def unfollow_user():
 def get_following_details():
     repos = _get_repos()
     current_user_email = get_jwt_identity()
-    current_user = repos.users.find_by_email(current_user_email)
+    current_user = _find_basic_user(repos, current_user_email)
     if not current_user:
         return jsonify({"message": "Usuario no encontrado"}), 404
 

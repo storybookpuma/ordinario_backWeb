@@ -1,5 +1,5 @@
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import logging
@@ -8,6 +8,7 @@ import spotipy
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, internal_error, rate_limit
 from ..services.spotify_import import import_spotify_history
+from ..services.taste_profile import recompute_taste_profile, safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("spotify_data", __name__)
@@ -46,6 +47,32 @@ def _spotify_paged_items(sp, first_page, item_key="items"):
         if not next_url:
             break
         page = sp.next(page)
+
+
+def _parse_datetime(value):
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _next_sync_at(user):
+    last_sync = _parse_datetime(user.get("last_spotify_sync_at"))
+    if not last_sync:
+        return None
+    return last_sync + timedelta(hours=24)
+
+
+def _should_skip_spotify_sync(user, force=False):
+    if force:
+        return False
+    next_sync = _next_sync_at(user)
+    return bool(next_sync and datetime.now(timezone.utc) < next_sync)
 
 
 def _image_url(images):
@@ -138,6 +165,15 @@ def spotify_sync():
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
+        force = request.args.get("force") == "true"
+        if _should_skip_spotify_sync(user, force=force):
+            return jsonify({
+                "message": "Spotify sync skipped; recent sync is still fresh.",
+                "skipped": True,
+                "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+                "nextSpotifySyncAt": _next_sync_at(user).isoformat(),
+            }), 200
+
         access_token = get_valid_spotify_token(user_email, repos.users)
         if not access_token:
             return jsonify({"message": "Por favor, reconecta Spotify."}), 401
@@ -207,8 +243,15 @@ def spotify_sync():
         except Exception:
             logger.exception("Failed to sync followed artists")
 
+        now = datetime.now(timezone.utc).isoformat()
         repos.spotify_sync_snapshots.complete(snapshot_id, sum(processed.values()))
-        return jsonify({"message": "Spotify sync completed.", "processed": dict(processed)}), 200
+        repos.users.update_by_id(user_id, {"$set": {"last_spotify_sync_at": now}})
+        user = repos.users.find_by_id(user_id) or user
+        cache = current_app.extensions.get("cache")
+        if cache:
+            cache.delete_prefix(f"taste_wall:{user_id}:")
+        safe_recompute_taste_profile(repos, user, logger)
+        return jsonify({"message": "Spotify sync completed.", "processed": dict(processed), "lastSpotifySyncAt": now}), 200
 
     except spotipy.exceptions.SpotifyException as error:
         logger.exception("Spotify sync failed")
@@ -231,7 +274,7 @@ def spotify_sync():
 @rate_limit(4)
 def spotify_import():
     repos = _get_repos()
-    user = repos.users.find_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_email(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -243,13 +286,19 @@ def spotify_import():
         return jsonify({"message": "Sube un archivo .zip o .json de Spotify."}), 400
 
     try:
+        mode = request.args.get("mode", "replace")
         result = import_spotify_history(
             repos,
             user["_id"],
             filename=upload.filename,
             file_bytes=upload.read(),
             content_type=upload.content_type,
+            mode=mode,
         )
+        cache = current_app.extensions.get("cache")
+        if cache:
+            cache.delete_prefix(f"taste_wall:{user['_id']}:")
+        safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"message": "Importación completada.", **result}), 201
     except ValueError as error:
         return jsonify({"message": str(error)}), 400
@@ -263,7 +312,7 @@ def spotify_import():
 @rate_limit(60)
 def premium_listening_dashboard():
     repos = _get_repos()
-    user = repos.users.find_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_email(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -304,16 +353,64 @@ def premium_listening_dashboard():
     }), 200
 
 
+@bp.route("/premium/taste-profile", methods=["GET"])
+@jwt_required()
+@rate_limit(60)
+def premium_taste_profile():
+    repos = _get_repos()
+    user = repos.users.find_basic_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+    plus_error = _require_plus_user(user)
+    if plus_error:
+        return plus_error
+
+    profile = repos.taste_profiles.get_for_user(user["_id"])
+    if not profile:
+        profile = recompute_taste_profile(repos, user)
+    next_sync = _next_sync_at(user)
+    return jsonify({
+        "isPlus": True,
+        "profile": profile,
+        "sync": {
+            "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+            "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
+            "canSyncNow": not _should_skip_spotify_sync(user),
+        },
+    }), 200
+
+
+@bp.route("/premium/taste-profile/recompute", methods=["POST"])
+@jwt_required()
+@rate_limit(10)
+def premium_taste_profile_recompute():
+    repos = _get_repos()
+    user = repos.users.find_basic_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+    plus_error = _require_plus_user(user)
+    if plus_error:
+        return plus_error
+    profile = recompute_taste_profile(repos, user)
+    return jsonify({"message": "Taste profile recalculado.", "profile": profile}), 200
+
+
 @bp.route("/taste/wall", methods=["GET"])
 @jwt_required()
 @rate_limit(80)
 def taste_wall():
     repos = _get_repos()
-    user = repos.users.find_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_email(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     limit = get_int_arg("limit", default=50, minimum=10, maximum=200)
+    cache = current_app.extensions.get("cache")
+    cache_key = f"taste_wall:{user['_id']}:{limit}"
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        return jsonify(cached), 200
+
     signals = repos.music_signals.recent_for_user(user["_id"], limit=limit)
     normalized = [_normalize_signal(signal) for signal in signals]
 
@@ -347,14 +444,17 @@ def taste_wall():
         if len(recent) == 6:
             break
 
-    return jsonify({
+    payload = {
         "currentEra": current_era,
         "totalSignals": len(normalized),
         "dominantType": top_type.capitalize() + "s" if top_type else "None yet",
         "pinnedItems": pinned,
         "recentItems": recent,
         "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
-    }), 200
+    }
+    if cache:
+        cache.set(cache_key, payload, ttl=120)
+    return jsonify(payload), 200
 
 
 def _normalize_signal(signal):

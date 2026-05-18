@@ -32,7 +32,8 @@ def create_spotify_oauth(user_email, redirect_uri=None):
 
 def get_valid_spotify_token(user_email, users_repository):
     try:
-        user = users_repository.find_by_email(user_email)
+        find_user = getattr(users_repository, "find_basic_by_email", users_repository.find_by_email)
+        user = find_user(user_email)
         if not user:
             logger.error("Spotify user not found in database.")
             return None

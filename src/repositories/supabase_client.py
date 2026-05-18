@@ -9,6 +9,7 @@ class SupabaseRestClient:
             "Authorization": f"Bearer {service_role_key}",
             "Content-Type": "application/json",
         }
+        self.session = requests.Session()
 
     def select_one(self, table, **filters):
         rows = self.select(table, limit=1, **filters)
@@ -25,7 +26,7 @@ class SupabaseRestClient:
         if columns is not None:
             params["select"] = columns
 
-        response = requests.get(
+        response = self.session.get(
             f"{self.base_url}/{table}",
             headers=self.headers,
             params=params,
@@ -35,7 +36,7 @@ class SupabaseRestClient:
         return response.json()
 
     def insert_one(self, table, payload):
-        response = requests.post(
+        response = self.session.post(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "return=representation"},
             json=payload,
@@ -49,7 +50,7 @@ class SupabaseRestClient:
         if not payloads:
             return []
         prefer = "return=representation" if returning else "return=minimal"
-        response = requests.post(
+        response = self.session.post(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": prefer},
             json=payloads,
@@ -63,7 +64,7 @@ class SupabaseRestClient:
             return []
         prefer = "resolution=merge-duplicates"
         prefer = f"{prefer},return=representation" if returning else f"{prefer},return=minimal"
-        response = requests.post(
+        response = self.session.post(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": prefer},
             params={"on_conflict": on_conflict},
@@ -75,7 +76,7 @@ class SupabaseRestClient:
 
     def update(self, table, filters, payload):
         params = self._eq_filters(filters)
-        response = requests.patch(
+        response = self.session.patch(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "return=representation"},
             params=params,
@@ -86,7 +87,7 @@ class SupabaseRestClient:
         return response.json()
 
     def delete(self, table, **filters):
-        response = requests.delete(
+        response = self.session.delete(
             f"{self.base_url}/{table}",
             headers=self.headers,
             params=self._eq_filters(filters),
@@ -95,9 +96,19 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.text
 
+    def delete_where(self, table, filters):
+        response = self.session.delete(
+            f"{self.base_url}/{table}",
+            headers=self.headers,
+            params=self._eq_filters(filters),
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.text
+
     def upload_storage(self, bucket, path, file_bytes, content_type="application/octet-stream"):
         storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
-        response = requests.post(
+        response = self.session.post(
             storage_url,
             headers={
                 "apikey": self.headers["apikey"],
@@ -113,7 +124,7 @@ class SupabaseRestClient:
 
     def delete_storage(self, bucket, path):
         storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
-        response = requests.delete(
+        response = self.session.delete(
             storage_url,
             headers={
                 "apikey": self.headers["apikey"],
@@ -129,7 +140,7 @@ class SupabaseRestClient:
         return f"{base}/storage/v1/object/public/{bucket}/{path}"
 
     def rpc(self, function_name, payload):
-        response = requests.post(
+        response = self.session.post(
             f"{self.base_url}/rpc/{function_name}",
             headers=self.headers,
             json=payload,

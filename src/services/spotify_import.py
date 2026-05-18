@@ -66,7 +66,7 @@ def iter_history_items(filename, file_bytes):
             yield item
 
 
-def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type=None):
+def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type=None, mode="replace"):
     if filename and filename.lower().endswith(".zip"):
         entries = safe_zip_json_entries(file_bytes)
         source_type = "spotify_extended_streaming_history_zip"
@@ -75,6 +75,11 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type
         source_type = "spotify_extended_streaming_history_json"
     else:
         raise ValueError("Sube un archivo .zip o .json de Spotify.")
+
+    if mode == "replace":
+        repos.music_signals.delete_imported_for_user(user_id)
+    elif mode != "merge":
+        raise ValueError("Modo de importación inválido.")
 
     batch = repos.spotify_import_batches.create(user_id, filename or "spotify-import", source_type)
     batch_id = batch.get("id") or batch.get("_id")

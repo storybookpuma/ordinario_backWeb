@@ -4,6 +4,7 @@ from marshmallow import ValidationError
 import logging
 
 from ..utils.api import get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit, internal_error
+from ..services.taste_profile import safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("reviews", __name__)
@@ -67,6 +68,10 @@ def create_review():
             strength=min(1.0, max(0.35, len(review_text.strip()) / 800)),
             metadata={"reviewId": str(review.get("_id") or review.get("id")), "preview": review_text[:180]},
         )
+        cache = current_app.extensions.get("cache")
+        if cache:
+            cache.delete_prefix(f"taste_wall:{user['_id']}:")
+        safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"review": _serialize_review(review, repos)}), 201
 
     except ValidationError:

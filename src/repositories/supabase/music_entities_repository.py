@@ -23,3 +23,12 @@ class SupabaseMusicEntitiesRepository:
 
     def upsert_many(self, payloads):
         return self.client.upsert_many(self.table, payloads, on_conflict="entity_type,spotify_id", returning=False)
+
+    def find(self, entity_type, spotify_id):
+        return self.client.select_one(self.table, entity_type=entity_type, spotify_id=spotify_id)
+
+    def find_many(self, entity_type, spotify_ids):
+        ids = [str(spotify_id) for spotify_id in spotify_ids if spotify_id]
+        if not ids:
+            return []
+        return self.client.select(self.table, entity_type=entity_type, spotify_id_in=",".join(ids))

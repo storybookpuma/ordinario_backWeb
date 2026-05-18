@@ -8,6 +8,17 @@ class SupabaseUsersRepository:
     def find_by_email(self, email):
         return self._to_app_user(self.client.select_one(self.table, email=email))
 
+    def find_basic_by_email(self, email):
+        return self._to_basic_user(self.client.select_one(self.table, email=email))
+
+    def find_session_by_email(self, email):
+        user = self.client.select_one(self.table, email=email)
+        if not user:
+            return None
+        session_user = self._to_basic_user(user)
+        session_user["following"] = self._following_for_user(user["id"])
+        return session_user
+
     def find_by_username(self, username):
         return self._to_app_user(self.client.select_one(self.table, username=username))
 
@@ -62,13 +73,11 @@ class SupabaseUsersRepository:
         raise NotImplementedError(f"Unsupported pull field for Supabase users: {field}")
 
     def find_many_by_ids(self, user_ids):
-        # This method will move to a follows repository during the full Supabase migration.
-        users = []
-        for user_id in user_ids:
-            user = self.find_by_id(user_id)
-            if user:
-                users.append(user)
-        return users
+        ids = [str(user_id) for user_id in user_ids if user_id]
+        if not ids:
+            return []
+        rows = self.client.select(self.table, id_in=",".join(ids))
+        return [self._to_basic_user(user) for user in rows]
 
     def _to_app_user(self, user):
         if not user:
@@ -90,6 +99,29 @@ class SupabaseUsersRepository:
             "spotify_token_expires_at": user.get("spotify_token_expires_at"),
             "plan": user.get("plan", "free"),
             "plus_expires_at": user.get("plus_expires_at"),
+            "last_spotify_sync_at": user.get("last_spotify_sync_at"),
+            "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
+        }
+
+    def _to_basic_user(self, user):
+        if not user:
+            return None
+        return {
+            "_id": user["id"],
+            "id": user["id"],
+            "username": user.get("username"),
+            "email": user.get("email"),
+            "profile_picture": user.get("profile_picture", ""),
+            "spotify_access_token": user.get("spotify_access_token"),
+            "spotify_refresh_token": user.get("spotify_refresh_token"),
+            "spotify_token_expires_at": user.get("spotify_token_expires_at"),
+            "plan": user.get("plan", "free"),
+            "plus_expires_at": user.get("plus_expires_at"),
+            "last_spotify_sync_at": user.get("last_spotify_sync_at"),
+            "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
+            "favorites": [],
+            "followers": [],
+            "following": [],
         }
 
     def _follow(self, follower_id, following_id):

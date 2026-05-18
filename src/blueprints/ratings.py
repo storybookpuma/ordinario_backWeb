@@ -4,6 +4,7 @@ from marshmallow import ValidationError
 import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
+from ..services.taste_profile import safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("ratings", __name__)
@@ -13,14 +14,27 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
+def _find_basic_user(repos, email):
+    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    return finder(email)
+
+
 def _invalidate_rating_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete(f"details:{entity_type}:{entity_id}")
+        cache.delete_prefix(f"entity_state:")
         cache.delete(f"charts:top_rated:{entity_type}:10")
         cache.delete(f"charts:top_rated:{entity_type}:20")
         cache.delete(f"charts:top_rated:{entity_type}:50")
         cache.delete_prefix("activity:")
+
+
+def _invalidate_profile_caches(user_id):
+    cache = current_app.extensions.get("cache")
+    if cache:
+        cache.delete_prefix(f"taste_wall:{user_id}:")
+        cache.delete_prefix("home:feed:")
 
 
 def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):
@@ -69,7 +83,7 @@ def rate_entity():
 
         repos = _get_repos()
         user_email = get_jwt_identity()
-        user = repos.users.find_by_email(user_email)
+        user = _find_basic_user(repos, user_email)
         if not user:
             logger.warning("User not found while rating entity")
             return jsonify({"message": "Usuario no encontrado."}), 404
@@ -84,6 +98,8 @@ def rate_entity():
         _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="create")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_profile_caches(user_id)
+        safe_recompute_taste_profile(repos, user, logger)
         logger.info("Rating summary recalculated")
         return jsonify({
             "message": "Calificación añadida correctamente.",
@@ -109,7 +125,7 @@ def update_rate_entity():
 
         repos = _get_repos()
         user_email = get_jwt_identity()
-        user = repos.users.find_by_email(user_email)
+        user = _find_basic_user(repos, user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -122,6 +138,8 @@ def update_rate_entity():
         _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="update")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_profile_caches(user_id)
+        safe_recompute_taste_profile(repos, user, logger)
         return jsonify({
             "message": "Calificación actualizada correctamente.",
             "averageRating": summary["averageRating"],
@@ -150,7 +168,7 @@ def delete_rate_entity():
 
         repos = _get_repos()
         user_email = get_jwt_identity()
-        user = repos.users.find_by_email(user_email)
+        user = _find_basic_user(repos, user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -163,6 +181,8 @@ def delete_rate_entity():
         _record_rating_signal(repos, user_id, entity_type, entity_id, 0, action="delete")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_profile_caches(user_id)
+        safe_recompute_taste_profile(repos, user, logger)
         return jsonify({
             "message": "Calificación eliminada correctamente.",
             "averageRating": summary["averageRating"],
@@ -195,7 +215,7 @@ def get_user_rating():
 
     repos = _get_repos()
     user_email = get_jwt_identity()
-    user = repos.users.find_by_email(user_email)
+    user = _find_basic_user(repos, user_email)
     if not user:
         logger.warning("User not found in get_user_rating request")
         return jsonify({"message": "Usuario no encontrado."}), 404

@@ -48,7 +48,7 @@ class SupabaseCommentsRepository:
             order="created_at.desc",
             parent_id="is.null",
         )
-        comments = [self._to_app_comment(row) for row in rows]
+        comments = self._to_app_comments(rows)
         return sorted(
             comments,
             key=lambda item: (-item["likes"], -item["timestamp"].timestamp()),
@@ -69,17 +69,21 @@ class SupabaseCommentsRepository:
             parent_id=str(parent_id),
             order="created_at.asc",
         )
-        return [self._to_app_comment(row) for row in rows]
+        return self._to_app_comments(rows)
 
     def reply_counts(self, comment_ids):
-        result = {}
-        for cid in comment_ids:
-            rows = self.client.select(
-                self.comments_table,
-                parent_id=str(cid),
-                columns="id",
-            )
-            result[str(cid)] = len(rows)
+        ids = [str(cid) for cid in comment_ids if cid]
+        result = {cid: 0 for cid in ids}
+        if not ids:
+            return result
+        rows = self.client.select(
+            self.comments_table,
+            parent_id_in=",".join(ids),
+            columns="parent_id",
+        )
+        for row in rows:
+            parent_id = str(row.get("parent_id"))
+            result[parent_id] = result.get(parent_id, 0) + 1
         return result
 
     def update_reaction(self, comment_id, update_fields):
@@ -132,6 +136,43 @@ class SupabaseCommentsRepository:
             "likes": len(liked_by),
             "liked_by": liked_by,
         }
+
+    def _to_app_comments(self, comments):
+        if not comments:
+            return []
+
+        user_ids = sorted({str(comment["user_id"]) for comment in comments if comment.get("user_id")})
+        comment_ids = sorted({str(comment["id"]) for comment in comments if comment.get("id")})
+        users = self.client.select(self.users_table, id_in=",".join(user_ids)) if user_ids else []
+        reactions = self.client.select(self.reactions_table, comment_id_in=",".join(comment_ids)) if comment_ids else []
+        users_by_id = {str(user["id"]): user for user in users}
+        liked_by_by_comment = {}
+        for reaction in reactions:
+            if reaction.get("reaction") != "like":
+                continue
+            liked_by_by_comment.setdefault(str(reaction["comment_id"]), []).append(str(reaction["user_id"]))
+
+        result = []
+        for comment in comments:
+            user = users_by_id.get(str(comment.get("user_id")))
+            liked_by = liked_by_by_comment.get(str(comment.get("id")), [])
+            result.append({
+                "_id": comment["id"],
+                "entity_type": comment["entity_type"],
+                "entity_id": comment["entity_id"],
+                "user_id": comment["user_id"],
+                "username": user.get("username", "") if user else "",
+                "user_photo": user.get("profile_picture", "") if user else "",
+                "user_email": user.get("email", "") if user else "",
+                "comment_text": comment["comment_text"],
+                "name": comment.get("name"),
+                "image": comment.get("image"),
+                "artist": comment.get("artist"),
+                "timestamp": self._parse_timestamp(comment["created_at"]),
+                "likes": len(liked_by),
+                "liked_by": liked_by,
+            })
+        return result
 
     def _parse_timestamp(self, value):
         if isinstance(value, datetime):

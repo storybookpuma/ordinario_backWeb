@@ -1,17 +1,37 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
 import logging
 
 from ..utils.api import get_json_body, get_string_field, validate_entity_type, rate_limit, internal_error
+from ..services.taste_profile import safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("favorites", __name__)
 
 
 def _get_repos():
-    from flask import current_app
     return current_app.extensions["repositories"]
+
+
+def _find_basic_user(repos, email):
+    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    return finder(email)
+
+
+def _favorites_cache_key(user_id):
+    return f"favorites:{user_id}"
+
+
+def _invalidate_profile_caches(user_id):
+    cache = current_app.extensions.get("cache")
+    if not cache:
+        return
+    cache.delete(_favorites_cache_key(user_id))
+    cache.delete_prefix(f"taste_wall:{user_id}:")
+    cache.delete_prefix("home:feed:")
+    cache.delete_prefix(f"entity_state:{user_id}:")
+    cache.delete(f"profile_details:{user_id}")
 
 
 def _record_favorite_signal(repos, user_id, favorite):
@@ -49,7 +69,7 @@ def add_favorite():
 
         repos = _get_repos()
         current_user_email = get_jwt_identity()
-        user = repos.users.find_by_email(current_user_email)
+        user = _find_basic_user(repos, current_user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -65,6 +85,8 @@ def add_favorite():
         }
         repos.favorites.add_for_email(current_user_email, new_favorite)
         _record_favorite_signal(repos, user["_id"], new_favorite)
+        _invalidate_profile_caches(user["_id"])
+        safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"message": "Favorito agregado exitosamente."}), 200
 
     except ValidationError:
@@ -84,7 +106,11 @@ def remove_favorite():
 
         repos = _get_repos()
         current_user_email = get_jwt_identity()
+        user = _find_basic_user(repos, current_user_email)
         repos.favorites.remove_for_email(current_user_email, entity_id)
+        if user:
+            _invalidate_profile_caches(user["_id"])
+            safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"message": "Favorito eliminado exitosamente."}), 200
 
     except ValidationError:
@@ -99,9 +125,17 @@ def remove_favorite():
 def get_favorites():
     repos = _get_repos()
     current_user_email = get_jwt_identity()
-    user = repos.users.find_by_email(current_user_email)
+    user = _find_basic_user(repos, current_user_email)
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
+    cache = current_app.extensions.get("cache")
+    cache_key = _favorites_cache_key(user["_id"])
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        return jsonify({"favorites": cached}), 200
+
     favorites = repos.favorites.list_for_user(user)
+    if cache:
+        cache.set(cache_key, favorites, ttl=120)
     return jsonify({"favorites": favorites}), 200

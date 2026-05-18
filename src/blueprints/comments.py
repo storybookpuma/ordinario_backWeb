@@ -23,6 +23,11 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
+def _find_basic_user(repos, email):
+    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    return finder(email)
+
+
 def _resolve_entity_read(entity_type, entity_id):
     repos = _get_repos()
     if entity_type == "profile":
@@ -38,6 +43,25 @@ def _get_author_ratings(repos, entity_type, entity_id):
     return {str(r["userId"]): r["rating"] for r in ratings}
 
 
+def _invalidate_comment_side_effect_caches(user_id):
+    cache = current_app.extensions.get("cache")
+    if not cache:
+        return
+    cache.delete_prefix("activity:")
+    cache.delete_prefix("home:feed:")
+    cache.delete_prefix(f"taste_wall:{user_id}:")
+
+
+def _comments_cache_prefix(entity_type, entity_id):
+    return f"comments:{entity_type}:{entity_id}:"
+
+
+def _invalidate_comments_cache(entity_type, entity_id):
+    cache = current_app.extensions.get("cache")
+    if cache:
+        cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
+
+
 @bp.route("/comments", methods=["POST"])
 @jwt_required()
 @rate_limit(30)
@@ -47,7 +71,7 @@ def add_comment(entity_type, entity_id):
         repos = _get_repos()
 
         current_user_email = get_jwt_identity()
-        user = repos.users.find_by_email(current_user_email)
+        user = _find_basic_user(repos, current_user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -88,6 +112,8 @@ def add_comment(entity_type, entity_id):
         rating = repos.ratings.find_user_rating(entity_type, entity_id, user["_id"])
         inserted["author_rating"] = rating["rating"] if rating else 0
         inserted["reply_count"] = 0
+        _invalidate_comments_cache(entity_type, entity_obj_id)
+        _invalidate_comment_side_effect_caches(user_id)
         return jsonify({"message": "Comentario agregado exitosamente.", "comment": inserted}), 201
 
     except ValidationError:
@@ -106,7 +132,7 @@ def delete_comment(entity_type, entity_id, comment_id):
         repos = _get_repos()
 
         current_user_email = get_jwt_identity()
-        user = repos.users.find_by_email(current_user_email)
+        user = _find_basic_user(repos, current_user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -123,6 +149,8 @@ def delete_comment(entity_type, entity_id, comment_id):
             return jsonify({"message": "No tienes permiso para eliminar este comentario."}), 403
 
         repos.comments.delete_by_id(comment_id)
+        _invalidate_comments_cache(entity_type, entity_obj_id)
+        _invalidate_comment_side_effect_caches(user_id)
         return jsonify({"message": "Comentario eliminado exitosamente."}), 200
 
     except ValidationError:
@@ -148,6 +176,11 @@ def get_comments(entity_type, entity_id):
         page = get_int_arg("page", 1, minimum=1)
         limit = get_int_arg("limit", 10, minimum=1, maximum=100)
         skip = (page - 1) * limit
+        cache = current_app.extensions.get("cache")
+        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}page:{page}:limit:{limit}"
+        cached = cache.get(cache_key) if cache else None
+        if cached is not None:
+            return jsonify(cached), 200
 
         comments_cursor = repos.comments.list_for_entity(entity_type, entity_obj_id, skip, limit)
         comments = []
@@ -171,14 +204,18 @@ def get_comments(entity_type, entity_id):
         total_pages = (total_comments + limit - 1) // limit
 
         current_app.logger.info("Comments fetched")
-        return jsonify({
+        payload = {
             "comments": comments,
             "pagination": {
                 "total_comments": total_comments,
                 "total_pages": total_pages,
+                "page": page,
                 "current_page": page,
             },
-        }), 200
+        }
+        if cache:
+            cache.set(cache_key, payload, ttl=60)
+        return jsonify(payload), 200
 
     except ValidationError:
         raise
@@ -198,6 +235,12 @@ def get_replies(entity_type, entity_id, comment_id):
         if entity_obj_id is None:
             return jsonify({"message": "ID de entidad inválido."}), 400
 
+        cache = current_app.extensions.get("cache")
+        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}replies:{comment_id}"
+        cached = cache.get(cache_key) if cache else None
+        if cached is not None:
+            return jsonify(cached), 200
+
         replies_cursor = repos.comments.list_replies(comment_id)
         replies = []
         for reply in replies_cursor:
@@ -212,7 +255,10 @@ def get_replies(entity_type, entity_id, comment_id):
             reply["author_rating"] = author_ratings.get(uid, 0)
             reply["reply_count"] = 0
 
-        return jsonify({"replies": replies}), 200
+        payload = {"replies": replies}
+        if cache:
+            cache.set(cache_key, payload, ttl=60)
+        return jsonify(payload), 200
 
     except ValidationError:
         raise
@@ -228,7 +274,7 @@ def like_comment(entity_type, entity_id, comment_id):
     try:
         repos = _get_repos()
         current_user_email = get_jwt_identity()
-        user = repos.users.find_by_email(current_user_email)
+        user = _find_basic_user(repos, current_user_email)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
         user_id = str(user["_id"])
@@ -259,6 +305,7 @@ def like_comment(entity_type, entity_id, comment_id):
             liked = True
 
         updated = serialize_public_comment(repos.comments.find_by_id(comment_id), entity_type)
+        _invalidate_comments_cache(entity_type, entity_obj_id)
         return jsonify({"message": "Like actualizado.", "comment": updated, "liked": liked}), 200
 
     except ValidationError:

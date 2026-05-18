@@ -64,3 +64,6 @@ class SupabaseMusicSignalsRepository:
         if signal_type:
             filters["signal_type"] = signal_type
         return self.client.select(self.table, order="occurred_at.desc", limit=limit, **filters)
+
+    def delete_imported_for_user(self, user_id):
+        return self.client.delete_where(self.table, {"user_id": str(user_id), "source": "spotify_import"})

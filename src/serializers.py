@@ -16,6 +16,8 @@ def serialize_current_user(user):
         "spotify_connected": bool(user.get("spotify_refresh_token") or user.get("spotify_access_token")),
         "plan": plan,
         "is_plus": plan == "plus",
+        "last_spotify_sync_at": user.get("last_spotify_sync_at"),
+        "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
     }
 
 

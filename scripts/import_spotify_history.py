@@ -10,6 +10,7 @@ def main():
     parser.add_argument("--email", required=True)
     parser.add_argument("--file", required=True)
     parser.add_argument("--mark-plus", action="store_true")
+    parser.add_argument("--mode", choices=["replace", "merge"], default="replace")
     args = parser.parse_args()
 
     path = Path(args.file)
@@ -29,6 +30,7 @@ def main():
             user["_id"],
             filename=path.name,
             file_bytes=path.read_bytes(),
+            mode=args.mode,
         )
         print(result)
 

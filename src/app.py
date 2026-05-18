@@ -204,6 +204,103 @@ def resolve_profile_entity_id(entity_id):
     return users_repository.get_profile_entity_id(entity_id)
 
 
+def get_current_session_user():
+    email = get_jwt_identity()
+    cache_key = f"session_user:{email}"
+    cached = app.extensions["cache"].get(cache_key)
+    if cached is not None:
+        return cached
+    find_user = getattr(users_repository, "find_session_by_email", users_repository.find_by_email)
+    user = find_user(email)
+    if user:
+        app.extensions["cache"].set(cache_key, user, ttl=60)
+    return user
+
+
+def get_current_basic_user():
+    email = get_jwt_identity()
+    cache_key = f"basic_user:{email}"
+    cached = app.extensions["cache"].get(cache_key)
+    if cached is not None:
+        return cached
+    find_user = getattr(users_repository, "find_basic_by_email", users_repository.find_by_email)
+    user = find_user(email)
+    if user:
+        app.extensions["cache"].set(cache_key, user, ttl=60)
+    return user
+
+
+def user_entity_state(user, entity_type, entity_id):
+    if not user or not entity_id:
+        return {"userRating": 0, "isFavorite": False}
+    user_id = user.get("_id") or user.get("id")
+    cache_key = f"entity_state:{user_id}:{entity_type}:{entity_id}"
+    cached = app.extensions["cache"].get(cache_key)
+    if cached is not None:
+        return cached
+    rating = ratings_repository.find_user_rating(entity_type, entity_id, user_id)
+    state = {
+        "userRating": rating.get("rating", 0) if rating else 0,
+        "isFavorite": favorites_repository.exists(user, entity_id),
+    }
+    app.extensions["cache"].set(cache_key, state, ttl=90)
+    return state
+
+
+def invalidate_user_cache(email=None, user_id=None):
+    cache = app.extensions.get("cache")
+    if not cache:
+        return
+    if email:
+        cache.delete(f"session_user:{email}")
+        cache.delete(f"basic_user:{email}")
+    if user_id:
+        cache.delete(f"profile_details:{user_id}")
+
+
+def cache_music_entity(entity_type, spotify_id, name, image=None, artist=None, album=None, spotify_url=None, metadata=None):
+    try:
+        repositories.music_entities.upsert(
+            entity_type,
+            spotify_id,
+            name,
+            image=image,
+            artist=artist,
+            album=album,
+            spotify_url=spotify_url,
+            metadata=metadata or {},
+        )
+    except Exception:
+        logger.debug("Could not cache music entity", exc_info=True)
+
+
+def basic_music_entity(entity_type, spotify_id):
+    try:
+        entity = repositories.music_entities.find(entity_type, spotify_id)
+    except Exception:
+        return None
+    if not entity:
+        return None
+    metadata = entity.get("metadata") or {}
+    return {
+        "id": entity.get("spotify_id"),
+        "name": entity.get("name"),
+        "artists": [part.strip() for part in (entity.get("artist") or "").split(",") if part.strip()],
+        "artist_ids": metadata.get("artist_ids") or [],
+        "album": entity.get("album"),
+        "album_id": metadata.get("album_id"),
+        "cover_image": entity.get("image"),
+        "duration_ms": metadata.get("duration_ms"),
+        "popularity": metadata.get("popularity", 0),
+        "preview_url": metadata.get("preview_url"),
+        "url": entity.get("spotify_url"),
+        "release_date": metadata.get("release_date"),
+        "genres": metadata.get("genres", []),
+        "followers": metadata.get("followers", 0),
+        "tracks": metadata.get("tracks", []),
+    }
+
+
 # Registrar blueprints
 from .blueprints import comments, favorites, ratings, reviews, social, spotify_data
 
@@ -455,6 +552,7 @@ def update_profile_picture():
                 user_email,
                 {'$set': {'profile_picture': public_url}}
             )
+            invalidate_user_cache(user_email, user.get("_id") or user.get("id"))
             return jsonify({'profile_picture': public_url}), 200
         else:
             return jsonify({'message': 'Usuario no encontrado'}), 404
@@ -478,6 +576,7 @@ def update_username():
             user_email,
             {'$set': {'username': new_username}}
         )
+        invalidate_user_cache(user_email, user.get("_id") or user.get("id"))
         return jsonify({'username': new_username}), 200
     else:
         return jsonify({'message': 'Usuario no encontrado'}), 404
@@ -510,8 +609,7 @@ def unlink_spotify():
 @jwt_required()
 def get_current_user():
     try:
-        current_user_email = get_jwt_identity()
-        user = users_repository.find_by_email(current_user_email)
+        user = get_current_session_user()
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -849,6 +947,124 @@ def top_artists_global():
         return internal_error("Error al obtener los artistas top.")
 
 
+@app.route('/home/feed', methods=['GET'])
+@jwt_required()
+@rate_limit(80)
+def home_feed():
+    """Single mobile home payload to avoid multiple startup round trips."""
+    user_email = get_jwt_identity()
+    user = get_current_session_user()
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    cache_key = f"home:feed:{user['_id']}"
+    cached = app.extensions["cache"].get(cache_key)
+    if cached is not None:
+        return jsonify(cached), 200
+
+    access_token = get_valid_spotify_token(user_email, users_repository)
+    payload = {
+        "albums": [],
+        "artists": [],
+        "recentlyListened": [],
+        "moreAlbums": [],
+        "moreArtists": [],
+        "topRated": [],
+        "activity": [],
+        "requiresReconnect": not bool(access_token),
+    }
+
+    try:
+        if access_token:
+            sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
+            releases = sp.new_releases(limit=50, offset=0, country='US')['albums']['items']
+            albums = [{
+                "id": album['id'],
+                "name": album['name'],
+                "artists": [artist['name'] for artist in album['artists']],
+                "url": album['external_urls']['spotify'],
+                "cover_image": album['images'][0]['url'] if album['images'] else None,
+                "type": album['album_type'],
+                "release_date": album.get('release_date'),
+                "total_tracks": album.get('total_tracks'),
+            } for album in releases]
+            payload["albums"] = albums[:20]
+            payload["moreAlbums"] = albums[20:40]
+
+            artist_ids = []
+            seen_artists = set()
+            for album in releases:
+                for artist in album['artists']:
+                    if artist['id'] not in seen_artists:
+                        seen_artists.add(artist['id'])
+                        artist_ids.append(artist['id'])
+            artist_rows = []
+            if artist_ids:
+                for artist in sp.artists(artist_ids[:50]).get('artists', []):
+                    if artist:
+                        artist_rows.append({
+                            "id": artist['id'],
+                            "name": artist['name'],
+                            "image": artist['images'][0]['url'] if artist['images'] else None,
+                            "url": artist['external_urls']['spotify'],
+                            "popularity": artist.get('popularity', 0),
+                            "genres": artist.get('genres', []),
+                        })
+            artist_rows.sort(key=lambda item: item.get('popularity', 0), reverse=True)
+            payload["artists"] = artist_rows[:20]
+            payload["moreArtists"] = artist_rows[20:40]
+
+            recently_played = sp.current_user_recently_played(limit=10)
+            payload["recentlyListened"] = [{
+                'id': item['track']['id'],
+                'name': item['track']['name'],
+                'artist': ', '.join([artist['name'] for artist in item['track']['artists']]),
+                'album': item['track']['album']['name'],
+                'cover_image': item['track']['album']['images'][0]['url'] if item['track']['album']['images'] else None,
+                'url': item['track']['external_urls']['spotify'],
+            } for item in recently_played.get('items', [])]
+    except Exception:
+        logger.exception("Spotify part of home feed failed")
+
+    try:
+        payload["topRated"] = [{
+            "entityId": item["_id"],
+            "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
+            "ratingCount": item["ratingCount"],
+            "name": item.get("name") or item["_id"],
+            "image": item.get("image"),
+            "artist": item.get("artist"),
+        } for item in ratings_repository.top_rated('song', 10)]
+    except Exception:
+        logger.exception("Top rated part of home feed failed")
+
+    try:
+        following_ids = user.get('following', [])
+        relevant_ids = list(set(following_ids + [str(user['_id'])]))
+        rows = repositories.ratings.client.rpc("activity_feed", {
+            "p_user_ids": relevant_ids,
+            "p_limit": 10,
+        })
+        payload["activity"] = [{
+            "type": row.get("type"),
+            "entityType": row.get("entity_type"),
+            "entityId": row.get("entity_id"),
+            "username": row.get("username") or "Usuario",
+            "userPhoto": row.get("user_photo"),
+            "text": row.get("text"),
+            "rating": row.get("rating"),
+            "name": row.get("name"),
+            "image": row.get("image"),
+            "artist": row.get("artist"),
+            "timestamp": row.get("occurred_at"),
+        } for row in rows]
+    except Exception:
+        logger.exception("Activity part of home feed failed")
+
+    app.extensions["cache"].set(cache_key, payload, ttl=180)
+    return jsonify(payload), 200
+
+
 @app.route('/videos', methods=['GET'])
 @rate_limit(60)
 def get_videos():
@@ -906,11 +1122,22 @@ def song_details():
     cache_key = f"details:song:{song_id}"
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
+        current_user = get_current_basic_user()
+        cached = {**cached, **user_entity_state(current_user, 'song', song_id)}
         return jsonify({'song': cached}), 200
 
     current_user_email = get_jwt_identity()
+    current_user = get_current_basic_user()
     access_token = get_valid_spotify_token(current_user_email, users_repository)
     if not access_token:
+        cached_entity = basic_music_entity('song', song_id)
+        if cached_entity:
+            rating_summary = ratings_repository.summarize_entity('song', song_id)
+            cached_entity['averageRating'] = rating_summary['averageRating']
+            cached_entity['ratingCount'] = rating_summary['ratingCount']
+            cached_entity['ratingDistribution'] = rating_summary['ratingDistribution']
+            cached_entity.update(user_entity_state(current_user, 'song', song_id))
+            return jsonify({'song': cached_entity}), 200
         return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
 
     try:
@@ -947,8 +1174,28 @@ def song_details():
         song_info['averageRating'] = rating_summary['averageRating']
         song_info['ratingCount'] = rating_summary['ratingCount']
         song_info['ratingDistribution'] = rating_summary['ratingDistribution']
+        song_info.update(user_entity_state(current_user, 'song', song_id))
+        cache_music_entity(
+            'song',
+            song_id,
+            song_info['name'],
+            image=song_info.get('cover_image'),
+            artist=', '.join(song_info.get('artists') or []),
+            album=song_info.get('album'),
+            spotify_url=song_info.get('url'),
+            metadata={
+                'artist_ids': song_info.get('artist_ids'),
+                'album_id': song_info.get('album_id'),
+                'duration_ms': song_info.get('duration_ms'),
+                'popularity': song_info.get('popularity'),
+                'preview_url': song_info.get('preview_url'),
+                'release_date': song_info.get('release_date'),
+                'genres': song_info.get('genres'),
+                'followers': song_info.get('followers'),
+            },
+        )
 
-        app.extensions["cache"].set(cache_key, song_info, ttl=600)
+        app.extensions["cache"].set(cache_key, {k: v for k, v in song_info.items() if k not in ('userRating', 'isFavorite')}, ttl=600)
         return jsonify({'song': song_info}), 200
 
     except spotipy.exceptions.SpotifyException as e:
@@ -969,9 +1216,12 @@ def album_details():
     cache_key = f"details:album:{album_id}"
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
+        current_user = get_current_basic_user()
+        cached = {**cached, **user_entity_state(current_user, 'album', album_id)}
         return jsonify({'album': cached}), 200
 
     current_user_email = get_jwt_identity()
+    current_user = get_current_basic_user()
     access_token = get_valid_spotify_token(current_user_email, users_repository)
     if not access_token:
         return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
@@ -1009,8 +1259,23 @@ def album_details():
         album_info['averageRating'] = rating_summary['averageRating']
         album_info['ratingCount'] = rating_summary['ratingCount']
         album_info['ratingDistribution'] = rating_summary['ratingDistribution']
+        album_info.update(user_entity_state(current_user, 'album', album_id))
+        cache_music_entity(
+            'album',
+            album_id,
+            album_info['name'],
+            image=album_info.get('cover_image'),
+            artist=', '.join(album_info.get('artists') or []),
+            spotify_url=album_info.get('url'),
+            metadata={
+                'artist_ids': album_info.get('artist_ids'),
+                'release_date': album_info.get('release_date'),
+                'total_tracks': album_info.get('total_tracks'),
+                'tracks': album_info.get('tracks'),
+            },
+        )
 
-        app.extensions["cache"].set(cache_key, album_info, ttl=600)
+        app.extensions["cache"].set(cache_key, {k: v for k, v in album_info.items() if k not in ('userRating', 'isFavorite')}, ttl=600)
         return jsonify({'album': album_info}), 200
 
     except spotipy.exceptions.SpotifyException as e:
@@ -1031,9 +1296,13 @@ def artist_details():
     cache_key = f"details:artist:{artist_id}"
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
+        current_user = get_current_basic_user()
+        artist = {**cached['artist'], **user_entity_state(current_user, 'artist', artist_id)}
+        cached = {**cached, 'artist': artist}
         return jsonify({'artist': cached['artist'], 'albums': cached['albums']}), 200
 
     current_user_email = get_jwt_identity()
+    current_user = get_current_basic_user()
     access_token = get_valid_spotify_token(current_user_email, users_repository)
     if not access_token:
         return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
@@ -1065,8 +1334,21 @@ def artist_details():
         artist_info['averageRating'] = rating_summary['averageRating']
         artist_info['ratingCount'] = rating_summary['ratingCount']
         artist_info['ratingDistribution'] = rating_summary['ratingDistribution']
+        artist_info.update(user_entity_state(current_user, 'artist', artist_id))
+        cache_music_entity(
+            'artist',
+            artist_id,
+            artist_info['name'],
+            image=artist_info.get('image'),
+            artist=artist_info.get('name'),
+            metadata={
+                'genres': artist_info.get('genres'),
+                'popularity': artist_info.get('popularity'),
+                'followers': artist_info.get('followers'),
+            },
+        )
 
-        app.extensions["cache"].set(cache_key, {'artist': artist_info, 'albums': albums_info}, ttl=600)
+        app.extensions["cache"].set(cache_key, {'artist': {k: v for k, v in artist_info.items() if k not in ('userRating', 'isFavorite')}, 'albums': albums_info}, ttl=600)
         return jsonify({'artist': artist_info, 'albums': albums_info}), 200
 
     except spotipy.exceptions.SpotifyException as e:
@@ -1084,6 +1366,11 @@ def get_profile_details():
         return jsonify({"message": "Se requiere profile_id"}), 400
 
     try:
+        cache_key = f"profile_details:{profile_id}"
+        cached = app.extensions["cache"].get(cache_key)
+        if cached is not None:
+            return jsonify(cached), 200
+
         user = users_repository.find_by_id(profile_id)
         if not user:
             return jsonify({"message": "Perfil no encontrado"}), 404
@@ -1091,6 +1378,7 @@ def get_profile_details():
         profile_data = serialize_public_profile(user, include_favorites=True)
         profile_data["favorites"] = get_user_favorites(user)
         profile_data["comments_enabled"] = True
+        app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
     except Exception as e:
         logger.exception("Error al cargar perfil")
@@ -1456,8 +1744,7 @@ def top_rated_charts():
 @jwt_required()
 @rate_limit(30)
 def monthly_wrapped():
-    user_email = get_jwt_identity()
-    current_user = users_repository.find_by_email(user_email)
+    current_user = get_current_session_user()
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -1607,8 +1894,7 @@ def monthly_wrapped():
 @jwt_required()
 @rate_limit(30)
 def user_badges():
-    user_email = get_jwt_identity()
-    current_user = users_repository.find_by_email(user_email)
+    current_user = get_current_session_user()
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -1686,8 +1972,7 @@ def activity_feed():
     limit = get_int_arg('limit', 20, minimum=1, maximum=50)
     scope = request.args.get('scope', 'global').strip()
 
-    user_email = get_jwt_identity()
-    current_user = users_repository.find_by_email(user_email)
+    current_user = get_current_session_user()
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
