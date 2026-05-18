@@ -24,6 +24,8 @@ def _invalidate_rating_cache(entity_type, entity_id):
     if cache:
         cache.delete(f"details:{entity_type}:{entity_id}")
         cache.delete_prefix(f"entity_state:")
+        cache.delete_prefix("mobile:home:")
+        cache.delete_prefix("mobile:entity:")
         cache.delete(f"charts:top_rated:{entity_type}:10")
         cache.delete(f"charts:top_rated:{entity_type}:20")
         cache.delete(f"charts:top_rated:{entity_type}:50")
@@ -35,6 +37,7 @@ def _invalidate_profile_caches(user_id):
     if cache:
         cache.delete_prefix(f"taste_wall:{user_id}:")
         cache.delete_prefix("home:feed:")
+        cache.delete_prefix("mobile:home:")
 
 
 def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):

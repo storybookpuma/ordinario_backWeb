@@ -32,3 +32,11 @@ class SupabaseMusicEntitiesRepository:
         if not ids:
             return []
         return self.client.select(self.table, entity_type=entity_type, spotify_id_in=",".join(ids))
+
+    def recent_by_type(self, entity_type, limit=20):
+        return self.client.select(
+            self.table,
+            entity_type=entity_type,
+            order="updated_at.desc",
+            limit=limit,
+        )

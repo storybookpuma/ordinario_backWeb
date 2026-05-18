@@ -15,7 +15,7 @@ from .spotify_integration import create_spotify_oauth, get_valid_spotify_token, 
 from .config import Config
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit
-from .utils.cache import TimedCache
+from .utils.cache import TimedCache, create_cache
 from .serializers import serialize_current_user, serialize_public_profile, serialize_comment, serialize_public_comment
 from .security import encrypt_token
 from werkzeug.utils import secure_filename
@@ -147,7 +147,7 @@ ratings_repository = repositories.ratings
 # Exponer repositorios y cache a blueprints vía extensions
 app.extensions = getattr(app, "extensions", {})
 app.extensions["repositories"] = repositories
-app.extensions["cache"] = TimedCache(default_ttl=300)
+app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=300)
 app.extensions["spotify_auth_codes"] = TimedCache(default_ttl=600)
 
 jwt = JWTManager(app)
@@ -302,10 +302,11 @@ def basic_music_entity(entity_type, spotify_id):
 
 
 # Registrar blueprints
-from .blueprints import comments, favorites, ratings, reviews, social, spotify_data
+from .blueprints import comments, favorites, mobile, ratings, reviews, social, spotify_data
 
 app.register_blueprint(comments.bp)
 app.register_blueprint(favorites.bp)
+app.register_blueprint(mobile.bp)
 app.register_blueprint(ratings.bp)
 app.register_blueprint(reviews.bp)
 app.register_blueprint(social.bp)

@@ -49,6 +49,7 @@ def _invalidate_comment_side_effect_caches(user_id):
         return
     cache.delete_prefix("activity:")
     cache.delete_prefix("home:feed:")
+    cache.delete_prefix("mobile:home:")
     cache.delete_prefix(f"taste_wall:{user_id}:")
 
 
@@ -60,6 +61,7 @@ def _invalidate_comments_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
+        cache.delete_prefix("mobile:entity:")
 
 
 @bp.route("/comments", methods=["POST"])

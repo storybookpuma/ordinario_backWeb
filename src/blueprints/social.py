@@ -21,6 +21,7 @@ def _invalidate_social_caches(email, user_id, target_id=None):
     cache.delete(f"session_user:{email}")
     cache.delete(f"basic_user:{email}")
     cache.delete_prefix("home:feed:")
+    cache.delete_prefix("mobile:home:")
     cache.delete(f"profile_details:{user_id}")
     if target_id:
         cache.delete(f"profile_details:{target_id}")

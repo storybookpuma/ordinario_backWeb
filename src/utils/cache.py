@@ -1,5 +1,11 @@
 import time
 import logging
+import pickle
+
+try:
+    import redis
+except ImportError:  # pragma: no cover - optional production dependency
+    redis = None
 
 logger = logging.getLogger(__name__)
 
@@ -36,3 +42,48 @@ class TimedCache:
 
     def clear(self):
         self._store.clear()
+
+
+class RedisCache:
+    """Redis-backed cache with the same API as TimedCache."""
+
+    def __init__(self, redis_url, default_ttl=300, key_prefix="songbox"):
+        if redis is None:
+            raise RuntimeError("redis package is not installed")
+        self.client = redis.Redis.from_url(redis_url, socket_timeout=2, socket_connect_timeout=2)
+        self.default_ttl = default_ttl
+        self.key_prefix = key_prefix.rstrip(":")
+        self.client.ping()
+
+    def _key(self, key):
+        return f"{self.key_prefix}:{key}"
+
+    def get(self, key):
+        value = self.client.get(self._key(key))
+        if value is None:
+            return None
+        return pickle.loads(value)
+
+    def set(self, key, value, ttl=None):
+        self.client.setex(self._key(key), ttl or self.default_ttl, pickle.dumps(value))
+
+    def delete(self, key):
+        self.client.delete(self._key(key))
+
+    def delete_prefix(self, prefix):
+        pattern = self._key(f"{prefix}*")
+        keys = list(self.client.scan_iter(match=pattern, count=100))
+        if keys:
+            self.client.delete(*keys)
+
+    def clear(self):
+        self.delete_prefix("")
+
+
+def create_cache(redis_url=None, default_ttl=300):
+    if redis_url:
+        try:
+            return RedisCache(redis_url, default_ttl=default_ttl)
+        except Exception:
+            logger.exception("Redis cache unavailable; falling back to in-memory cache")
+    return TimedCache(default_ttl=default_ttl)
