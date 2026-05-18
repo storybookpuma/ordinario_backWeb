@@ -18,6 +18,14 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
+def _invalidate_premium_caches(user_id):
+    cache = current_app.extensions.get("cache")
+    if not cache:
+        return
+    cache.delete(f"premium_dashboard:{user_id}")
+    cache.delete(f"premium_taste_profile:{user_id}")
+
+
 def _is_plus_user(user):
     return (user or {}).get("plan") == "plus"
 
@@ -250,6 +258,7 @@ def spotify_sync():
         cache = current_app.extensions.get("cache")
         if cache:
             cache.delete_prefix(f"taste_wall:{user_id}:")
+        _invalidate_premium_caches(user_id)
         safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"message": "Spotify sync completed.", "processed": dict(processed), "lastSpotifySyncAt": now}), 200
 
@@ -298,6 +307,7 @@ def spotify_import():
         cache = current_app.extensions.get("cache")
         if cache:
             cache.delete_prefix(f"taste_wall:{user['_id']}:")
+        _invalidate_premium_caches(user["_id"])
         safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"message": "Importación completada.", **result}), 201
     except ValueError as error:
@@ -319,6 +329,12 @@ def premium_listening_dashboard():
     if plus_error:
         return plus_error
 
+    cache = current_app.extensions.get("cache")
+    cache_key = f"premium_dashboard:{user['_id']}"
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        return jsonify(cached), 200
+
     latest_import = repos.spotify_import_batches.latest_completed_for_user(user["_id"])
     summary = (latest_import or {}).get("summary") or {}
     signals = repos.music_signals.list_for_user(user["_id"], limit=5000, source="spotify_import", signal_type="imported_play")
@@ -339,7 +355,7 @@ def premium_listening_dashboard():
     imported_ids = {_spotify_id_from_uri_or_url(signal.get("spotify_id") or signal.get("entity_id")) for signal in signals}
     overlap_count = len(rated_ids.intersection(imported_ids))
 
-    return jsonify({
+    payload = {
         "isPlus": True,
         "hasImport": bool(latest_import),
         "latestImport": latest_import,
@@ -350,7 +366,10 @@ def premium_listening_dashboard():
             "ratedSongs": len(rated_ids),
             "importedSongsSample": len(imported_ids),
         },
-    }), 200
+    }
+    if cache:
+        cache.set(cache_key, payload, ttl=300)
+    return jsonify(payload), 200
 
 
 @bp.route("/premium/taste-profile", methods=["GET"])
@@ -365,11 +384,17 @@ def premium_taste_profile():
     if plus_error:
         return plus_error
 
+    cache = current_app.extensions.get("cache")
+    cache_key = f"premium_taste_profile:{user['_id']}"
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        return jsonify(cached), 200
+
     profile = repos.taste_profiles.get_for_user(user["_id"])
     if not profile:
         profile = recompute_taste_profile(repos, user)
     next_sync = _next_sync_at(user)
-    return jsonify({
+    payload = {
         "isPlus": True,
         "profile": profile,
         "sync": {
@@ -377,7 +402,10 @@ def premium_taste_profile():
             "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
             "canSyncNow": not _should_skip_spotify_sync(user),
         },
-    }), 200
+    }
+    if cache:
+        cache.set(cache_key, payload, ttl=300)
+    return jsonify(payload), 200
 
 
 @bp.route("/premium/taste-profile/recompute", methods=["POST"])
@@ -392,6 +420,7 @@ def premium_taste_profile_recompute():
     if plus_error:
         return plus_error
     profile = recompute_taste_profile(repos, user)
+    _invalidate_premium_caches(user["_id"])
     return jsonify({"message": "Taste profile recalculado.", "profile": profile}), 200
 
 

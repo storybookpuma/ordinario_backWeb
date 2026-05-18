@@ -974,9 +974,10 @@ def home_feed():
         "requiresReconnect": not bool(access_token),
     }
 
-    try:
-        if access_token:
-            sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
+    if access_token:
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=5)
+        releases = []
+        try:
             releases = sp.new_releases(limit=50, offset=0, country='US')['albums']['items']
             albums = [{
                 "id": album['id'],
@@ -990,7 +991,10 @@ def home_feed():
             } for album in releases]
             payload["albums"] = albums[:20]
             payload["moreAlbums"] = albums[20:40]
+        except Exception:
+            logger.exception("Spotify releases part of home feed failed")
 
+        try:
             artist_ids = []
             seen_artists = set()
             for album in releases:
@@ -1013,7 +1017,10 @@ def home_feed():
             artist_rows.sort(key=lambda item: item.get('popularity', 0), reverse=True)
             payload["artists"] = artist_rows[:20]
             payload["moreArtists"] = artist_rows[20:40]
+        except Exception:
+            logger.exception("Spotify artists part of home feed failed")
 
+        try:
             recently_played = sp.current_user_recently_played(limit=10)
             payload["recentlyListened"] = [{
                 'id': item['track']['id'],
@@ -1023,8 +1030,8 @@ def home_feed():
                 'cover_image': item['track']['album']['images'][0]['url'] if item['track']['album']['images'] else None,
                 'url': item['track']['external_urls']['spotify'],
             } for item in recently_played.get('items', [])]
-    except Exception:
-        logger.exception("Spotify part of home feed failed")
+        except Exception:
+            logger.exception("Spotify recently played part of home feed failed")
 
     try:
         payload["topRated"] = [{
