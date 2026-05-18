@@ -3,6 +3,7 @@ from datetime import datetime
 
 def serialize_current_user(user):
     user_id = user.get("_id") or user.get("id")
+    plan = user.get("plan") or "free"
     return {
         "id": str(user_id) if user_id is not None else "",
         "username": user.get("username"),
@@ -13,6 +14,8 @@ def serialize_current_user(user):
         "following": user.get("following", []),
         "trivia_scores": user.get("trivia_scores", []),
         "spotify_connected": bool(user.get("spotify_refresh_token") or user.get("spotify_access_token")),
+        "plan": plan,
+        "is_plus": plan == "plus",
     }
 
 

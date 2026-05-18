@@ -1,0 +1,200 @@
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from io import BytesIO
+import json
+import zipfile
+
+
+MAX_IMPORT_FILES = 40
+MAX_UNCOMPRESSED_BYTES = 220 * 1024 * 1024
+SIGNAL_CHUNK_SIZE = 750
+ENTITY_CHUNK_SIZE = 500
+
+
+def spotify_track_id(uri):
+    if not uri or not isinstance(uri, str) or not uri.startswith("spotify:track:"):
+        return None
+    return uri.rsplit(":", 1)[-1]
+
+
+def parse_timestamp(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
+def signal_strength(ms_played, skipped):
+    minutes = max(0, int(ms_played or 0)) / 60000
+    base = min(1, minutes / 4)
+    if skipped:
+        base *= 0.35
+    return round(max(0.05, base), 4)
+
+
+def safe_zip_json_entries(file_bytes):
+    with zipfile.ZipFile(BytesIO(file_bytes)) as archive:
+        entries = [entry for entry in archive.infolist() if entry.filename.endswith(".json")]
+        if len(entries) > MAX_IMPORT_FILES:
+            raise ValueError("El archivo ZIP contiene demasiados JSON.")
+        total_size = sum(entry.file_size for entry in entries)
+        if total_size > MAX_UNCOMPRESSED_BYTES:
+            raise ValueError("El historial de Spotify es demasiado grande.")
+        for entry in entries:
+            if entry.filename.startswith("/") or ".." in entry.filename.split("/"):
+                raise ValueError("El ZIP contiene rutas inválidas.")
+            if "Streaming_History_Audio" not in entry.filename:
+                continue
+            yield entry.filename, archive.read(entry)
+
+
+def json_file_entries(filename, file_bytes):
+    yield filename or "spotify-history.json", file_bytes
+
+
+def iter_history_items(filename, file_bytes):
+    try:
+        data = json.loads(file_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"No se pudo leer {filename}.") from exc
+    if not isinstance(data, list):
+        raise ValueError(f"{filename} no contiene un historial válido.")
+    for item in data:
+        if isinstance(item, dict):
+            yield item
+
+
+def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type=None):
+    if filename and filename.lower().endswith(".zip"):
+        entries = safe_zip_json_entries(file_bytes)
+        source_type = "spotify_extended_streaming_history_zip"
+    elif filename and filename.lower().endswith(".json"):
+        entries = json_file_entries(filename, file_bytes)
+        source_type = "spotify_extended_streaming_history_json"
+    else:
+        raise ValueError("Sube un archivo .zip o .json de Spotify.")
+
+    batch = repos.spotify_import_batches.create(user_id, filename or "spotify-import", source_type)
+    batch_id = batch.get("id") or batch.get("_id")
+
+    processed = 0
+    skipped = 0
+    total_ms = 0
+    years = Counter()
+    tracks = Counter()
+    artists = Counter()
+    albums = Counter()
+    platforms = Counter()
+    signals = []
+    entities = {}
+
+    try:
+        repos.spotify_import_batches.mark_processing(batch_id)
+        for entry_name, entry_bytes in entries:
+            for item in iter_history_items(entry_name, entry_bytes):
+                spotify_id = spotify_track_id(item.get("spotify_track_uri"))
+                track_name = item.get("master_metadata_track_name")
+                artist_name = item.get("master_metadata_album_artist_name")
+                album_name = item.get("master_metadata_album_album_name")
+                occurred_at = parse_timestamp(item.get("ts"))
+                if not spotify_id or not track_name or not occurred_at:
+                    skipped += 1
+                    continue
+
+                ms_played = int(item.get("ms_played") or 0)
+                was_skipped = bool(item.get("skipped"))
+                total_ms += ms_played
+                years[occurred_at.year] += ms_played
+                tracks[(spotify_id, track_name, artist_name or "")] += ms_played
+                if artist_name:
+                    artists[artist_name] += ms_played
+                if album_name:
+                    albums[(album_name, artist_name or "")] += ms_played
+                if item.get("platform"):
+                    platforms[item.get("platform")] += 1
+
+                entities[("song", spotify_id)] = {
+                    "entity_type": "song",
+                    "spotify_id": spotify_id,
+                    "name": track_name,
+                    "artist": artist_name,
+                    "album": album_name,
+                    "spotify_url": f"https://open.spotify.com/track/{spotify_id}",
+                    "metadata": {
+                        "spotifyId": spotify_id,
+                        "name": track_name,
+                        "artist": artist_name,
+                        "album": album_name,
+                    },
+                }
+                signals.append({
+                    "user_id": str(user_id),
+                    "source": "spotify_import",
+                    "signal_type": "imported_play",
+                    "entity_type": "song",
+                    "entity_id": spotify_id,
+                    "spotify_id": spotify_id,
+                    "strength": signal_strength(ms_played, was_skipped),
+                    "occurred_at": occurred_at.isoformat(),
+                    "metadata": {
+                        "spotifyId": spotify_id,
+                        "name": track_name,
+                        "artist": artist_name,
+                        "album": album_name,
+                        "msPlayed": ms_played,
+                        "skipped": was_skipped,
+                        "platform": item.get("platform"),
+                        "reasonStart": item.get("reason_start"),
+                        "reasonEnd": item.get("reason_end"),
+                        "shuffle": item.get("shuffle"),
+                        "offline": item.get("offline"),
+                    },
+                    "import_batch_id": batch_id,
+                })
+                processed += 1
+
+                if len(signals) >= SIGNAL_CHUNK_SIZE:
+                    repos.music_signals.insert_many(signals)
+                    signals = []
+                if len(entities) >= ENTITY_CHUNK_SIZE:
+                    repos.music_entities.upsert_many(list(entities.values()))
+                    entities = {}
+
+        if signals:
+            repos.music_signals.insert_many(signals)
+        if entities:
+            repos.music_entities.upsert_many(list(entities.values()))
+
+        summary = build_import_summary(processed, skipped, total_ms, years, tracks, artists, albums, platforms)
+        repos.spotify_import_batches.complete(batch_id, processed, summary)
+        return {"batchId": batch_id, "processed": processed, "skipped": skipped, "summary": summary}
+    except Exception as exc:
+        repos.spotify_import_batches.fail(batch_id, str(exc))
+        raise
+
+
+def build_import_summary(processed, skipped, total_ms, years, tracks, artists, albums, platforms):
+    def hours(ms):
+        return round(ms / 3600000, 1)
+
+    return {
+        "processedPlays": processed,
+        "skippedRows": skipped,
+        "totalMs": total_ms,
+        "totalHours": hours(total_ms),
+        "activeYears": len(years),
+        "topYears": [{"year": year, "hours": hours(ms)} for year, ms in years.most_common(8)],
+        "topTracks": [
+            {"spotifyId": spotify_id, "name": name, "artist": artist, "hours": hours(ms)}
+            for (spotify_id, name, artist), ms in tracks.most_common(12)
+        ],
+        "topArtists": [{"name": name, "hours": hours(ms)} for name, ms in artists.most_common(12)],
+        "topAlbums": [
+            {"name": name, "artist": artist, "hours": hours(ms)}
+            for (name, artist), ms in albums.most_common(12)
+        ],
+        "platforms": [{"name": name, "count": count} for name, count in platforms.most_common(8)],
+        "importedAt": datetime.now(timezone.utc).isoformat(),
+    }

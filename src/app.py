@@ -17,6 +17,7 @@ from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit
 from .utils.cache import TimedCache
 from .serializers import serialize_current_user, serialize_public_profile, serialize_comment, serialize_public_comment
+from .security import encrypt_token
 from werkzeug.utils import secure_filename
 from flask_cors import CORS
 import spotipy
@@ -354,8 +355,8 @@ def spotify_callback():
         users_repository.update_by_email(
             user_email,
             {'$set': {
-                'spotify_access_token': token_info['access_token'],
-                'spotify_refresh_token': token_info.get('refresh_token'),
+                'spotify_access_token': encrypt_token(app, token_info['access_token']),
+                'spotify_refresh_token': encrypt_token(app, token_info.get('refresh_token')),
                 'spotify_token_expires_at': token_info['expires_at']
             }}
         )

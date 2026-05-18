@@ -5,6 +5,9 @@ import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 import time
 import logging
+from flask import current_app
+
+from .security import decrypt_token, encrypt_token
 
 
 logger = logging.getLogger(__name__)
@@ -35,8 +38,8 @@ def get_valid_spotify_token(user_email, users_repository):
             return None
 
         token_info = {
-            'access_token': user.get('spotify_access_token'),
-            'refresh_token': user.get('spotify_refresh_token'),
+            'access_token': decrypt_token(current_app, user.get('spotify_access_token')),
+            'refresh_token': decrypt_token(current_app, user.get('spotify_refresh_token')),
             'expires_at': user.get('spotify_token_expires_at')
         }
 
@@ -52,8 +55,8 @@ def get_valid_spotify_token(user_email, users_repository):
                 users_repository.update_by_email(
                     user_email,
                     {'$set': {
-                        'spotify_access_token': token_info['access_token'],
-                        'spotify_refresh_token': token_info.get('refresh_token', token_info['refresh_token']),
+                        'spotify_access_token': encrypt_token(current_app, token_info['access_token']),
+                        'spotify_refresh_token': encrypt_token(current_app, token_info.get('refresh_token', token_info['refresh_token'])),
                         'spotify_token_expires_at': token_info['expires_at']
                     }}
                 )

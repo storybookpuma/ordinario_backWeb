@@ -1,12 +1,13 @@
 from collections import Counter, defaultdict
 from datetime import datetime
-from flask import Blueprint, jsonify, current_app
+from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import logging
 import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, internal_error, rate_limit
+from ..services.spotify_import import import_spotify_history
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("spotify_data", __name__)
@@ -14,6 +15,37 @@ bp = Blueprint("spotify_data", __name__)
 
 def _get_repos():
     return current_app.extensions["repositories"]
+
+
+def _is_plus_user(user):
+    return (user or {}).get("plan") == "plus"
+
+
+def _require_plus_user(user):
+    if not _is_plus_user(user):
+        return jsonify({"message": "SongBox Plus es requerido para esta función.", "code": "plus_required"}), 403
+    return None
+
+
+def _spotify_id_from_uri_or_url(value):
+    if not value:
+        return None
+    if value.startswith("spotify:track:"):
+        return value.rsplit(":", 1)[-1]
+    if "/track/" in value:
+        return value.split("/track/", 1)[-1].split("?", 1)[0]
+    return value
+
+
+def _spotify_paged_items(sp, first_page, item_key="items"):
+    page = first_page or {}
+    while page:
+        for item in page.get(item_key, []) or []:
+            yield item
+        next_url = page.get("next")
+        if not next_url:
+            break
+        page = sp.next(page)
 
 
 def _image_url(images):
@@ -148,7 +180,7 @@ def spotify_sync():
             logger.exception("Failed to sync recently played")
 
         try:
-            for item in sp.current_user_saved_tracks(limit=50).get("items", []):
+            for item in _spotify_paged_items(sp, sp.current_user_saved_tracks(limit=50)):
                 track = item.get("track") or {}
                 _record_signal(repos, user_id, "saved_track", "song", _track_payload(track), 0.68, {"addedAt": item.get("added_at")}, item.get("added_at"))
                 processed["saved_tracks"] += 1
@@ -156,7 +188,7 @@ def spotify_sync():
             logger.exception("Failed to sync saved tracks")
 
         try:
-            for item in sp.current_user_saved_albums(limit=50).get("items", []):
+            for item in _spotify_paged_items(sp, sp.current_user_saved_albums(limit=50)):
                 album = item.get("album") or {}
                 _record_signal(repos, user_id, "saved_album", "album", _album_payload(album), 0.72, {"addedAt": item.get("added_at")}, item.get("added_at"))
                 processed["saved_albums"] += 1
@@ -164,10 +196,14 @@ def spotify_sync():
             logger.exception("Failed to sync saved albums")
 
         try:
-            followed = sp.current_user_followed_artists(limit=50).get("artists", {}).get("items", [])
-            for item in followed:
-                _record_signal(repos, user_id, "followed_artist", "artist", _artist_payload(item), 0.76)
-                processed["followed_artists"] += 1
+            page = sp.current_user_followed_artists(limit=50).get("artists", {})
+            while page:
+                for item in page.get("items", []) or []:
+                    _record_signal(repos, user_id, "followed_artist", "artist", _artist_payload(item), 0.76)
+                    processed["followed_artists"] += 1
+                if not page.get("next"):
+                    break
+                page = sp.next(page)
         except Exception:
             logger.exception("Failed to sync followed artists")
 
@@ -188,6 +224,84 @@ def spotify_sync():
         except Exception:
             pass
         return internal_error("Error al sincronizar Spotify.")
+
+
+@bp.route("/spotify/import", methods=["POST"])
+@jwt_required()
+@rate_limit(4)
+def spotify_import():
+    repos = _get_repos()
+    user = repos.users.find_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+    plus_error = _require_plus_user(user)
+    if plus_error:
+        return plus_error
+
+    upload = request.files.get("file")
+    if not upload:
+        return jsonify({"message": "Sube un archivo .zip o .json de Spotify."}), 400
+
+    try:
+        result = import_spotify_history(
+            repos,
+            user["_id"],
+            filename=upload.filename,
+            file_bytes=upload.read(),
+            content_type=upload.content_type,
+        )
+        return jsonify({"message": "Importación completada.", **result}), 201
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 400
+    except Exception:
+        logger.exception("Spotify import failed")
+        return internal_error("Error al importar tu historial de Spotify.")
+
+
+@bp.route("/premium/listening-dashboard", methods=["GET"])
+@jwt_required()
+@rate_limit(60)
+def premium_listening_dashboard():
+    repos = _get_repos()
+    user = repos.users.find_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+    plus_error = _require_plus_user(user)
+    if plus_error:
+        return plus_error
+
+    latest_import = repos.spotify_import_batches.latest_completed_for_user(user["_id"])
+    summary = (latest_import or {}).get("summary") or {}
+    signals = repos.music_signals.list_for_user(user["_id"], limit=5000, source="spotify_import", signal_type="imported_play")
+    songbox_signals = repos.music_signals.list_for_user(user["_id"], limit=500, source="songbox")
+
+    recent = []
+    for signal in signals[:10]:
+        metadata = signal.get("metadata") or {}
+        recent.append({
+            "spotifyId": signal.get("spotify_id"),
+            "name": metadata.get("name"),
+            "artist": metadata.get("artist"),
+            "album": metadata.get("album"),
+            "playedAt": str(signal.get("occurred_at") or ""),
+        })
+
+    rated_ids = {_spotify_id_from_uri_or_url(signal.get("spotify_id") or signal.get("entity_id")) for signal in songbox_signals if signal.get("signal_type") == "rating"}
+    imported_ids = {_spotify_id_from_uri_or_url(signal.get("spotify_id") or signal.get("entity_id")) for signal in signals}
+    overlap_count = len(rated_ids.intersection(imported_ids))
+
+    return jsonify({
+        "isPlus": True,
+        "hasImport": bool(latest_import),
+        "latestImport": latest_import,
+        "summary": summary,
+        "recentPlays": recent,
+        "songboxContrast": {
+            "ratedImportedSongs": overlap_count,
+            "ratedSongs": len(rated_ids),
+            "importedSongsSample": len(imported_ids),
+        },
+    }), 200
 
 
 @bp.route("/taste/wall", methods=["GET"])

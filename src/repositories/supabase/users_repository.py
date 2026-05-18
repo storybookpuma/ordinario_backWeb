@@ -88,6 +88,8 @@ class SupabaseUsersRepository:
             "spotify_access_token": user.get("spotify_access_token"),
             "spotify_refresh_token": user.get("spotify_refresh_token"),
             "spotify_token_expires_at": user.get("spotify_token_expires_at"),
+            "plan": user.get("plan", "free"),
+            "plus_expires_at": user.get("plus_expires_at"),
         }
 
     def _follow(self, follower_id, following_id):

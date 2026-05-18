@@ -20,3 +20,6 @@ class SupabaseMusicEntitiesRepository:
             rows = self.client.update(self.table, {"entity_type": entity_type, "spotify_id": spotify_id}, payload)
             return rows[0] if rows else existing
         return self.client.insert_one(self.table, payload)
+
+    def upsert_many(self, payloads):
+        return self.client.upsert_many(self.table, payloads, on_conflict="entity_type,spotify_id", returning=False)

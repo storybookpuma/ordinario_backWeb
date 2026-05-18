@@ -23,6 +23,9 @@ class SupabaseMusicSignalsRepository:
             payload["occurred_at"] = occurred_at
         return self.client.insert_one(self.table, payload)
 
+    def insert_many(self, payloads):
+        return self.client.insert_many(self.table, payloads, returning=False)
+
     def upsert(self, user_id, source, signal_type, entity_type, entity_id=None, spotify_id=None, strength=1, metadata=None, import_batch_id=None, occurred_at=None):
         payload = {
             "user_id": str(user_id),
@@ -53,3 +56,11 @@ class SupabaseMusicSignalsRepository:
 
     def recent_for_user(self, user_id, limit=25):
         return self.client.select(self.table, user_id=str(user_id), order="occurred_at.desc", limit=limit)
+
+    def list_for_user(self, user_id, limit=10000, source=None, signal_type=None):
+        filters = {"user_id": str(user_id)}
+        if source:
+            filters["source"] = source
+        if signal_type:
+            filters["signal_type"] = signal_type
+        return self.client.select(self.table, order="occurred_at.desc", limit=limit, **filters)

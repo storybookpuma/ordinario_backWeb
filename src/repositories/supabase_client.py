@@ -45,6 +45,34 @@ class SupabaseRestClient:
         rows = response.json()
         return rows[0] if rows else None
 
+    def insert_many(self, table, payloads, *, returning=True):
+        if not payloads:
+            return []
+        prefer = "return=representation" if returning else "return=minimal"
+        response = requests.post(
+            f"{self.base_url}/{table}",
+            headers={**self.headers, "Prefer": prefer},
+            json=payloads,
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.json() if returning else []
+
+    def upsert_many(self, table, payloads, *, on_conflict, returning=False):
+        if not payloads:
+            return []
+        prefer = "resolution=merge-duplicates"
+        prefer = f"{prefer},return=representation" if returning else f"{prefer},return=minimal"
+        response = requests.post(
+            f"{self.base_url}/{table}",
+            headers={**self.headers, "Prefer": prefer},
+            params={"on_conflict": on_conflict},
+            json=payloads,
+            timeout=60,
+        )
+        response.raise_for_status()
+        return response.json() if returning else []
+
     def update(self, table, filters, payload):
         params = self._eq_filters(filters)
         response = requests.patch(

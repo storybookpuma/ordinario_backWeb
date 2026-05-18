@@ -5,13 +5,13 @@ from .supabase.music_entities_repository import SupabaseMusicEntitiesRepository
 from .supabase.ratings_repository import SupabaseRatingsRepository
 from .supabase.reviews_repository import SupabaseReviewsRepository
 from .supabase.spotify_profiles_repository import SupabaseSpotifyProfilesRepository
-from .supabase.spotify_sync_snapshots_repository import SupabaseSpotifySyncSnapshotsRepository
+from .supabase.spotify_sync_snapshots_repository import SupabaseSpotifySyncSnapshotsRepository, SupabaseSpotifyImportBatchesRepository
 from .supabase.users_repository import SupabaseUsersRepository
 from .supabase_client import create_supabase_client
 
 
 class Repositories:
-    def __init__(self, users, comments, favorites, ratings, reviews, music_signals, spotify_profiles, music_entities, spotify_sync_snapshots):
+    def __init__(self, users, comments, favorites, ratings, reviews, music_signals, spotify_profiles, music_entities, spotify_sync_snapshots, spotify_import_batches):
         self.users = users
         self.comments = comments
         self.favorites = favorites
@@ -21,6 +21,7 @@ class Repositories:
         self.spotify_profiles = spotify_profiles
         self.music_entities = music_entities
         self.spotify_sync_snapshots = spotify_sync_snapshots
+        self.spotify_import_batches = spotify_import_batches
 
 
 def create_repositories(app):
@@ -37,4 +38,5 @@ def create_repositories(app):
         spotify_profiles=SupabaseSpotifyProfilesRepository(client),
         music_entities=SupabaseMusicEntitiesRepository(client),
         spotify_sync_snapshots=SupabaseSpotifySyncSnapshotsRepository(client),
+        spotify_import_batches=SupabaseSpotifyImportBatchesRepository(client),
     )
