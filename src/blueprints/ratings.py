@@ -4,6 +4,7 @@ from marshmallow import ValidationError
 import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
+from ..utils.cache import invalidate_user_home_caches
 from ..services.taste_profile import safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
@@ -19,25 +20,24 @@ def _find_basic_user(repos, email):
     return finder(email)
 
 
-def _invalidate_rating_cache(entity_type, entity_id):
+def _invalidate_rating_cache(entity_type, entity_id, user_id=None):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete(f"details:{entity_type}:{entity_id}")
         cache.delete_prefix(f"entity_state:")
-        cache.delete_prefix("mobile:home:")
         cache.delete_prefix("mobile:entity:")
         cache.delete(f"charts:top_rated:{entity_type}:10")
         cache.delete(f"charts:top_rated:{entity_type}:20")
         cache.delete(f"charts:top_rated:{entity_type}:50")
         cache.delete_prefix("activity:")
+        invalidate_user_home_caches(cache, user_id)
 
 
 def _invalidate_profile_caches(user_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete_prefix(f"taste_wall:{user_id}:")
-        cache.delete_prefix("home:feed:")
-        cache.delete_prefix("mobile:home:")
+        invalidate_user_home_caches(cache, user_id)
 
 
 def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):
@@ -100,7 +100,7 @@ def rate_entity():
         repos.ratings.create(entity_type, entity_id, user_id, rating, name=name, image=image, artist=artist)
         _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="create")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
         safe_recompute_taste_profile(repos, user, logger)
         logger.info("Rating summary recalculated")
@@ -140,7 +140,7 @@ def update_rate_entity():
         repos.ratings.update_rating(entity_type, entity_id, user_id, rating, name=name, image=image, artist=artist)
         _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="update")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
         safe_recompute_taste_profile(repos, user, logger)
         return jsonify({
@@ -183,7 +183,7 @@ def delete_rate_entity():
         repos.ratings.delete_rating(entity_type, entity_id, user_id)
         _record_rating_signal(repos, user_id, entity_type, entity_id, 0, action="delete")
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id)
+        _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
         safe_recompute_taste_profile(repos, user, logger)
         return jsonify({

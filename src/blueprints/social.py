@@ -5,6 +5,7 @@ import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
 from ..serializers import serialize_public_profile
+from ..utils.cache import invalidate_user_home_caches
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("social", __name__)
@@ -20,10 +21,10 @@ def _invalidate_social_caches(email, user_id, target_id=None):
         return
     cache.delete(f"session_user:{email}")
     cache.delete(f"basic_user:{email}")
-    cache.delete_prefix("home:feed:")
-    cache.delete_prefix("mobile:home:")
+    invalidate_user_home_caches(cache, user_id)
     cache.delete(f"profile_details:{user_id}")
     if target_id:
+        invalidate_user_home_caches(cache, target_id)
         cache.delete(f"profile_details:{target_id}")
 
 

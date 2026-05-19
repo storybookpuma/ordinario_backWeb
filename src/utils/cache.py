@@ -87,3 +87,11 @@ def create_cache(redis_url=None, default_ttl=300):
         except Exception:
             logger.exception("Redis cache unavailable; falling back to in-memory cache")
     return TimedCache(default_ttl=default_ttl)
+
+
+def invalidate_user_home_caches(cache, user_id):
+    """Drop per-user home payloads (legacy /home/feed and /mobile/home)."""
+    if not cache or not user_id:
+        return
+    cache.delete(f"home:feed:{user_id}")
+    cache.delete(f"mobile:home:{user_id}")

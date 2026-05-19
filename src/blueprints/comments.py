@@ -13,6 +13,7 @@ from ..utils.api import (
     internal_error,
 )
 from ..serializers import serialize_public_comment
+from ..utils.cache import invalidate_user_home_caches
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +49,7 @@ def _invalidate_comment_side_effect_caches(user_id):
     if not cache:
         return
     cache.delete_prefix("activity:")
-    cache.delete_prefix("home:feed:")
-    cache.delete_prefix("mobile:home:")
+    invalidate_user_home_caches(cache, user_id)
     cache.delete_prefix(f"taste_wall:{user_id}:")
 
 
