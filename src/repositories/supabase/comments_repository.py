@@ -54,6 +54,22 @@ class SupabaseCommentsRepository:
             key=lambda item: (-item["likes"], -item["timestamp"].timestamp()),
         )
 
+    def list_for_entity_cursor(self, entity_type, entity_id, cursor=None, limit=10):
+        filters = {
+            "entity_type": entity_type,
+            "entity_id": str(entity_id),
+            "parent_id": "is.null",
+        }
+        if cursor:
+            filters["created_at_lt"] = cursor
+        rows = self.client.select(
+            self.comments_table,
+            limit=limit,
+            order="created_at.desc",
+            **filters,
+        )
+        return self._to_app_comments(rows)
+
     def count_for_entity(self, entity_type, entity_id):
         try:
             return int(self.client.rpc("entity_comment_count", {

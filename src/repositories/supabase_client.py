@@ -156,6 +156,14 @@ class SupabaseRestClient:
                 result[key.replace("_ilike", "")] = f"ilike.{value}"
             elif key.endswith("_in"):
                 result[key.replace("_in", "")] = f"in.({value})"
+            elif key.endswith("_lt"):
+                result[key.replace("_lt", "")] = f"lt.{value}"
+            elif key.endswith("_lte"):
+                result[key.replace("_lte", "")] = f"lte.{value}"
+            elif key.endswith("_gt"):
+                result[key.replace("_gt", "")] = f"gt.{value}"
+            elif key.endswith("_gte"):
+                result[key.replace("_gte", "")] = f"gte.{value}"
             elif isinstance(value, str) and value.startswith("is."):
                 result[key] = value
             else:

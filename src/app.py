@@ -15,6 +15,7 @@ from .spotify_integration import create_spotify_oauth, get_valid_spotify_token, 
 from .config import Config
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit
+from .utils.perf import now_ms, elapsed_ms, log_perf
 from .utils.cache import TimedCache, create_cache
 from .serializers import serialize_current_user, serialize_public_profile, serialize_comment, serialize_public_comment
 from .security import encrypt_token
@@ -1977,8 +1978,10 @@ def user_badges():
 @jwt_required()
 @rate_limit(60)
 def activity_feed():
+    started = now_ms()
     limit = get_int_arg('limit', 20, minimum=1, maximum=50)
     scope = request.args.get('scope', 'global').strip()
+    cursor = request.args.get('cursor')
 
     current_user = get_current_session_user()
     if not current_user:
@@ -1992,20 +1995,27 @@ def activity_feed():
         relevant_ids = list(set(following_ids + [current_user_id]))
         if not relevant_ids:
             return jsonify({"activities": []}), 200
-        cache_key = f"activity:personalized:{current_user_id}:{limit}"
+        cache_key = f"activity:personalized:{current_user_id}:{limit}:cursor:{cursor or 'first'}"
     else:
         relevant_ids = None
-        cache_key = f"activity:global:{limit}"
+        cache_key = f"activity:global:{limit}:cursor:{cursor or 'first'}"
 
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
+        if isinstance(cached, dict):
+            log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=True, scope=scope)
+            return jsonify(cached), 200
+        log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=True, scope=scope)
         return jsonify({"activities": cached}), 200
 
     try:
         rows = repositories.ratings.client.rpc("activity_feed", {
             "p_user_ids": relevant_ids if is_personalized else None,
-            "p_limit": limit,
+            "p_limit": limit + 1,
+            "p_before": cursor,
         })
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         activities = [{
             "type": row.get("type"),
             "entityType": row.get("entity_type"),
@@ -2019,9 +2029,12 @@ def activity_feed():
             "artist": row.get("artist"),
             "timestamp": row.get("occurred_at"),
         } for row in rows]
+        next_cursor = activities[-1]["timestamp"] if has_more and activities else None
 
-        app.extensions["cache"].set(cache_key, activities, ttl=300)
-        return jsonify({"activities": activities}), 200
+        payload = {"activities": activities, "nextCursor": next_cursor, "hasMore": bool(next_cursor)}
+        app.extensions["cache"].set(cache_key, payload, ttl=300)
+        log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=False, scope=scope, count=len(activities), has_more=has_more)
+        return jsonify(payload), 200
 
     except Exception as e:
         logger.exception("Error al obtener activity feed")

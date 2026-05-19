@@ -57,6 +57,12 @@ class SupabaseMusicSignalsRepository:
     def recent_for_user(self, user_id, limit=25):
         return self.client.select(self.table, user_id=str(user_id), order="occurred_at.desc", limit=limit)
 
+    def recent_for_user_cursor(self, user_id, limit=25, cursor=None):
+        filters = {"user_id": str(user_id)}
+        if cursor:
+            filters["occurred_at_lt"] = cursor
+        return self.client.select(self.table, order="occurred_at.desc", limit=limit, **filters)
+
     def list_for_user(self, user_id, limit=10000, source=None, signal_type=None):
         filters = {"user_id": str(user_id)}
         if source:

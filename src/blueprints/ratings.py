@@ -4,7 +4,7 @@ from marshmallow import ValidationError
 import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
-from ..utils.cache import invalidate_user_home_caches
+from ..utils.cache import invalidate_user_home_caches, invalidate_user_profile_caches
 from ..services.taste_profile import safe_recompute_taste_profile
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,7 @@ def _invalidate_profile_caches(user_id):
     if cache:
         cache.delete_prefix(f"taste_wall:{user_id}:")
         invalidate_user_home_caches(cache, user_id)
+        invalidate_user_profile_caches(cache, user_id)
 
 
 def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):

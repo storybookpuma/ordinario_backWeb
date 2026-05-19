@@ -96,3 +96,9 @@ def invalidate_user_home_caches(cache, user_id):
     cache.delete(f"home:feed:{user_id}")
     cache.delete(f"mobile:home:{user_id}")
     cache.delete_prefix(f"mobile:home:v")
+
+
+def invalidate_user_profile_caches(cache, user_id):
+    if not cache or not user_id:
+        return
+    cache.delete_prefix(f"mobile:profile:v3:{user_id}")

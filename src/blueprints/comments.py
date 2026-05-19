@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from flask import Blueprint, jsonify, current_app
+from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
 import logging
@@ -14,6 +14,7 @@ from ..utils.api import (
 )
 from ..serializers import serialize_public_comment
 from ..utils.cache import invalidate_user_home_caches
+from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,7 @@ def delete_comment(entity_type, entity_id, comment_id):
 @bp.route("/comments", methods=["GET"])
 @jwt_required()
 def get_comments(entity_type, entity_id):
+    started = now_ms()
     try:
         current_app.logger.info("Comment list request received")
         validate_entity_type(entity_type)
@@ -177,14 +179,21 @@ def get_comments(entity_type, entity_id):
 
         page = get_int_arg("page", 1, minimum=1)
         limit = get_int_arg("limit", 10, minimum=1, maximum=100)
+        cursor = request.args.get("cursor")
         skip = (page - 1) * limit
         cache = current_app.extensions.get("cache")
-        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}page:{page}:limit:{limit}"
+        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}cursor:{cursor or 'first'}:page:{page}:limit:{limit}"
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
+            log_perf("comments_list", duration_ms=elapsed_ms(started), cache_hit=True, entity_type=entity_type)
             return jsonify(cached), 200
 
-        comments_cursor = repos.comments.list_for_entity(entity_type, entity_obj_id, skip, limit)
+        if cursor:
+            comments_cursor = repos.comments.list_for_entity_cursor(entity_type, entity_obj_id, cursor=cursor, limit=limit + 1)
+        else:
+            comments_cursor = repos.comments.list_for_entity(entity_type, entity_obj_id, skip, limit + 1)
+        has_more = len(comments_cursor) > limit
+        comments_cursor = comments_cursor[:limit]
         comments = []
         for comment in comments_cursor:
             try:
@@ -204,6 +213,7 @@ def get_comments(entity_type, entity_id):
 
         total_comments = repos.comments.count_for_entity(entity_type, entity_obj_id)
         total_pages = (total_comments + limit - 1) // limit
+        next_cursor = comments[-1]["timestamp"] if has_more and comments else None
 
         current_app.logger.info("Comments fetched")
         payload = {
@@ -213,10 +223,15 @@ def get_comments(entity_type, entity_id):
                 "total_pages": total_pages,
                 "page": page,
                 "current_page": page,
+                "nextCursor": next_cursor.isoformat() if hasattr(next_cursor, "isoformat") else next_cursor,
+                "hasMore": has_more,
             },
+            "nextCursor": next_cursor.isoformat() if hasattr(next_cursor, "isoformat") else next_cursor,
+            "hasMore": has_more,
         }
         if cache:
             cache.set(cache_key, payload, ttl=60)
+        log_perf("comments_list", duration_ms=elapsed_ms(started), cache_hit=False, entity_type=entity_type, count=len(comments), has_more=has_more)
         return jsonify(payload), 200
 
     except ValidationError:

@@ -7,6 +7,7 @@ import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, internal_error, rate_limit
+from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
 from ..services.taste_profile import recompute_taste_profile, safe_recompute_taste_profile
 
@@ -25,6 +26,7 @@ def _invalidate_premium_caches(user_id):
     cache.delete(f"premium_dashboard:{user_id}")
     cache.delete(f"premium_taste_profile:{user_id}")
     cache.delete_prefix("mobile:premium:")
+    cache.delete_prefix(f"mobile:profile:v3:{user_id}")
 
 
 def _is_plus_user(user):
@@ -429,19 +431,24 @@ def premium_taste_profile_recompute():
 @jwt_required()
 @rate_limit(80)
 def taste_wall():
+    started = now_ms()
     repos = _get_repos()
     user = repos.users.find_basic_by_email(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     limit = get_int_arg("limit", default=50, minimum=10, maximum=200)
+    cursor = request.args.get("cursor")
     cache = current_app.extensions.get("cache")
-    cache_key = f"taste_wall:{user['_id']}:{limit}"
+    cache_key = f"taste_wall:{user['_id']}:{limit}:cursor:{cursor or 'first'}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
+        log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=True)
         return jsonify(cached), 200
 
-    signals = repos.music_signals.recent_for_user(user["_id"], limit=limit)
+    signal_rows = repos.music_signals.recent_for_user_cursor(user["_id"], limit=limit + 1, cursor=cursor)
+    has_more = len(signal_rows) > limit
+    signals = signal_rows[:limit]
     normalized = [_normalize_signal(signal) for signal in signals]
 
     type_counts = Counter(signal["entityType"] for signal in normalized if signal.get("entityType") in ("song", "album", "artist"))
@@ -481,9 +488,12 @@ def taste_wall():
         "pinnedItems": pinned,
         "recentItems": recent,
         "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
+        "nextCursor": str(signals[-1].get("occurred_at")) if has_more and signals else None,
+        "hasMore": has_more,
     }
     if cache:
         cache.set(cache_key, payload, ttl=120)
+    log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=False, count=len(recent), has_more=has_more)
     return jsonify(payload), 200
 
 

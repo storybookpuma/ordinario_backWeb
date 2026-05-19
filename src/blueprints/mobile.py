@@ -1,12 +1,14 @@
 from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from copy import deepcopy
+from collections import Counter
 import os
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
+from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
 MOBILE_CACHE_VERSION = "v3"
@@ -503,10 +505,115 @@ def _candidate_incomplete_rows(repos, scan_limit):
                 rows.append(row)
     return rows
 
+
+def _normalize_signal(signal):
+    metadata = signal.get("metadata") or {}
+    return {
+        "source": signal.get("source"),
+        "signalType": signal.get("signalType") or signal.get("signal_type"),
+        "entityType": signal.get("entityType") or signal.get("entity_type"),
+        "entityId": signal.get("entityId") or signal.get("entity_id"),
+        "spotifyId": signal.get("spotifyId") or signal.get("spotify_id"),
+        "strength": float(signal.get("strength") or 0),
+        "occurredAt": str(signal.get("occurredAt") or signal.get("occurred_at") or ""),
+        "metadata": metadata,
+    }
+
+
+def _signal_to_item(signal):
+    metadata = signal.get("metadata") or {}
+    return {
+        "entityType": signal.get("entityType"),
+        "entityId": signal.get("entityId") or signal.get("spotifyId"),
+        "name": metadata.get("name") or metadata.get("album") or signal.get("entityId"),
+        "image": metadata.get("image"),
+        "artist": metadata.get("artist"),
+        "source": signal.get("source"),
+        "signalType": signal.get("signalType"),
+    }
+
+
+def _build_taste_wall_payload(repos, user_id, limit=50, cursor=None):
+    rows = repos.music_signals.recent_for_user_cursor(user_id, limit=limit + 1, cursor=cursor)
+    page_rows = rows[:limit]
+    normalized = [_normalize_signal(signal) for signal in page_rows]
+    type_counts = Counter(signal["entityType"] for signal in normalized if signal.get("entityType") in ("song", "album", "artist"))
+    top_type = type_counts.most_common(1)[0][0] if type_counts else None
+    current_era = {
+        "song": "Track diary era",
+        "album": "Album mode",
+        "artist": "Artist deep-dive era",
+    }.get(top_type, "Building a taste archive")
+
+    seen = set()
+    pinned = []
+    for signal in sorted(normalized, key=lambda item: item.get("strength") or 0, reverse=True):
+        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
+        if key in seen or signal.get("entityType") not in ("song", "album", "artist"):
+            continue
+        seen.add(key)
+        pinned.append(_signal_to_item(signal))
+        if len(pinned) == 4:
+            break
+
+    recent = []
+    seen_recent = set()
+    for signal in normalized:
+        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
+        if key in seen_recent or signal.get("entityType") not in ("song", "album", "artist"):
+            continue
+        seen_recent.add(key)
+        recent.append(_signal_to_item(signal))
+        if len(recent) == 6:
+            break
+
+    next_cursor = None
+    if len(rows) > limit and page_rows:
+        next_cursor = str(page_rows[-1].get("occurred_at") or page_rows[-1].get("occurredAt") or "") or None
+
+    return {
+        "currentEra": current_era,
+        "totalSignals": len(normalized),
+        "dominantType": top_type.capitalize() + "s" if top_type else "None yet",
+        "pinnedItems": pinned,
+        "recentItems": recent,
+        "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
+        "nextCursor": next_cursor,
+        "hasMore": bool(next_cursor),
+    }
+
+
+def _build_mobile_profile_payload(repos, user):
+    user_id = str(user["_id"])
+    favorites = repos.favorites.list_for_user(user)
+    following_ids = (user.get("following") or [])[:12]
+    following_users = repos.users.find_many_by_ids(following_ids) if following_ids else []
+    return {
+        "user": {
+            "id": user_id,
+            "username": user.get("username"),
+            "profile_picture": user.get("profile_picture"),
+            "plan": user.get("plan", "free"),
+            "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+        },
+        "favorites": favorites,
+        "tasteWall": _build_taste_wall_payload(repos, user_id, limit=50),
+        "followingUsers": following_users,
+        "stats": {
+            "favorites": len(favorites),
+            "following": len(user.get("following") or []),
+        },
+        "sync": {
+            "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+            "canSyncNow": False,
+        },
+    }
+
 @bp.route("/mobile/home", methods=["GET"])
 @jwt_required()
 @rate_limit(120)
 def mobile_home():
+    started = now_ms()
     repos = _repos()
     user = _session_user(repos)
     if not user:
@@ -515,6 +622,7 @@ def mobile_home():
     cache_key = f"mobile:home:{MOBILE_CACHE_VERSION}:{user['_id']}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
+        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=True, source=cached.get("source"))
         return jsonify(cached), 200
 
     email = get_jwt_identity()
@@ -545,16 +653,46 @@ def mobile_home():
 
         if cache:
             cache.set(cache_key, payload, ttl=ttl)
+        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=False, source=payload.get("source"), ttl=ttl)
         return jsonify(payload), 200
     except Exception:
         current_app.logger.exception("Error building mobile home")
         return internal_error("Error al cargar Home.")
 
 
+@bp.route("/mobile/profile/me", methods=["GET"])
+@jwt_required()
+@rate_limit(120)
+def mobile_profile_me():
+    started = now_ms()
+    repos = _repos()
+    user = _session_user(repos)
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    cache = _cache()
+    cache_key = f"mobile:profile:{MOBILE_CACHE_VERSION}:{user['_id']}"
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        log_perf("mobile_profile", duration_ms=elapsed_ms(started), cache_hit=True)
+        return jsonify(cached), 200
+
+    try:
+        payload = _build_mobile_profile_payload(repos, user)
+        if cache:
+            cache.set(cache_key, payload, ttl=180)
+        log_perf("mobile_profile", duration_ms=elapsed_ms(started), cache_hit=False)
+        return jsonify(payload), 200
+    except Exception:
+        current_app.logger.exception("Error loading mobile profile")
+        return internal_error("Error al cargar perfil.")
+
+
 @bp.route("/mobile/entity/<entity_type>/<entity_id>", methods=["GET"])
 @jwt_required()
 @rate_limit(180)
 def mobile_entity(entity_type, entity_id):
+    started = now_ms()
     if entity_type not in ("song", "album", "artist"):
         return json_error("Tipo de entidad inválido.", 400, code="invalid_entity_type")
 
@@ -570,6 +708,7 @@ def mobile_entity(entity_type, entity_id):
         email = get_jwt_identity()
         access_token = get_valid_spotify_token(email, repos.users)
         public_payload = cache.get(public_cache_key) if cache else None
+        public_cache_hit = public_payload is not None
         if public_payload is None:
             public_payload = _build_entity_public_payload(repos, entity_type, entity_id, access_token=access_token)
             if cache:
@@ -580,6 +719,7 @@ def mobile_entity(entity_type, entity_id):
         if detail:
             detail.update(_entity_state(repos, user, entity_type, entity_id))
 
+        log_perf("mobile_entity", duration_ms=elapsed_ms(started), public_cache_hit=public_cache_hit, entity_type=entity_type)
         return jsonify(payload), 200
     except Exception:
         current_app.logger.exception("Error loading mobile entity")
