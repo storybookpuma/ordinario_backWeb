@@ -7,6 +7,7 @@ from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
 
 bp = Blueprint("mobile", __name__)
+MOBILE_CACHE_VERSION = "v2"
 
 
 def _repos():
@@ -359,7 +360,7 @@ def mobile_home():
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     cache = _cache()
-    cache_key = f"mobile:home:{user['_id']}"
+    cache_key = f"mobile:home:{MOBILE_CACHE_VERSION}:{user['_id']}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         return jsonify(cached), 200
@@ -410,7 +411,7 @@ def mobile_entity(entity_type, entity_id):
         return jsonify({"message": "Usuario no encontrado."}), 404
     cache = _cache()
     user_id = user.get("_id") or user.get("id")
-    cache_key = f"mobile:entity:{user_id}:{entity_type}:{entity_id}"
+    cache_key = f"mobile:entity:{MOBILE_CACHE_VERSION}:{user_id}:{entity_type}:{entity_id}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         return jsonify(cached), 200
@@ -466,7 +467,7 @@ def mobile_premium_insights():
         return jsonify({"isPlus": False, "message": "Plus requerido."}), 403
 
     cache = _cache()
-    cache_key = f"mobile:premium:{user['_id']}:insights"
+    cache_key = f"mobile:premium:{MOBILE_CACHE_VERSION}:{user['_id']}:insights"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         return jsonify(cached), 200

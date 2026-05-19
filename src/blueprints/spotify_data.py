@@ -24,7 +24,7 @@ def _invalidate_premium_caches(user_id):
         return
     cache.delete(f"premium_dashboard:{user_id}")
     cache.delete(f"premium_taste_profile:{user_id}")
-    cache.delete_prefix(f"mobile:premium:{user_id}")
+    cache.delete_prefix("mobile:premium:")
 
 
 def _is_plus_user(user):
