@@ -9,3 +9,13 @@ services:
         value: supabase
       - key: PYTHON_VERSION
         value: 3.11.10
+  - type: worker
+    name: songbox-worker
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: rq worker --url $REDIS_URL spotify
+    envVars:
+      - key: DATABASE_PROVIDER
+        value: supabase
+      - key: PYTHON_VERSION
+        value: 3.11.10

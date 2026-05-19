@@ -2,6 +2,7 @@ from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from copy import deepcopy
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 import os
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -97,6 +98,29 @@ def _is_plus(user):
     if not user:
         return False
     return user.get("plan") == "plus"
+
+
+def _parse_datetime(value):
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _spotify_sync_state(user):
+    last_sync = _parse_datetime(user.get("last_spotify_sync_at"))
+    next_sync = last_sync + timedelta(hours=24) if last_sync else None
+    can_sync_now = not next_sync or datetime.now(timezone.utc) >= next_sync
+    return {
+        "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+        "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
+        "canSyncNow": can_sync_now,
+    }
 
 
 def _entity_card(row):
@@ -603,10 +627,7 @@ def _build_mobile_profile_payload(repos, user):
             "favorites": len(favorites),
             "following": len(user.get("following") or []),
         },
-        "sync": {
-            "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
-            "canSyncNow": False,
-        },
+        "sync": _spotify_sync_state(user),
     }
 
 @bp.route("/mobile/home", methods=["GET"])
@@ -759,11 +780,7 @@ def mobile_premium_insights():
                 "importedSongsSample": summary.get("uniqueTracks") or summary.get("processedPlays") or 0,
             },
             "tasteProfile": profile,
-            "sync": {
-                "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
-                "nextSpotifySyncAt": None,
-                "canSyncNow": True,
-            },
+            "sync": _spotify_sync_state(user),
             "source": "read_model",
         }
         if cache:

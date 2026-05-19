@@ -7,6 +7,7 @@ import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, internal_error, rate_limit
+from ..utils.jobs import create_queue, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
 from ..services.taste_profile import recompute_taste_profile, safe_recompute_taste_profile
@@ -164,11 +165,156 @@ def _record_signal(repos, user_id, signal_type, entity_type, payload, strength, 
     )
 
 
+def _sync_lock_key(user_id):
+    return f"spotify_sync_job:{user_id}"
+
+
+def _serialize_sync_job(job):
+    if not job:
+        return None
+    status = job.get_status(refresh=True)
+    payload = {
+        "jobId": job.id,
+        "status": status,
+        "userId": job.meta.get("user_id") if job.meta else None,
+        "createdAt": job.created_at.isoformat() if job.created_at else None,
+        "startedAt": job.started_at.isoformat() if job.started_at else None,
+        "endedAt": job.ended_at.isoformat() if job.ended_at else None,
+    }
+    if status == "finished":
+        payload["result"] = job.result
+    if status == "failed":
+        payload["error"] = job.exc_info
+    return payload
+
+
+def _enqueue_spotify_sync(user, user_email, force=False):
+    queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
+    if not queue:
+        return None
+
+    user_id = str(user["_id"])
+    cache = current_app.extensions.get("cache")
+    existing_job_id = cache.get(_sync_lock_key(user_id)) if cache else None
+    if existing_job_id:
+        existing_job = fetch_job(current_app.config.get("REDIS_URL"), existing_job_id)
+        if existing_job and existing_job.get_status(refresh=True) in {"queued", "started", "deferred", "scheduled"}:
+            return existing_job
+
+    job = queue.enqueue(
+        "src.jobs.spotify_sync.run_spotify_sync_job",
+        user_email,
+        force,
+        job_timeout=900,
+        result_ttl=3600,
+        failure_ttl=86400,
+        meta={"user_id": user_id, "user_email": user_email},
+    )
+    if cache:
+        cache.set(_sync_lock_key(user_id), job.id, ttl=900)
+    return job
+
+
+def perform_spotify_sync(repos, user_email, cache=None, force=False):
+    snapshot_id = None
+    user = repos.users.find_by_email(user_email)
+    if not user:
+        raise ValueError("Usuario no encontrado.")
+
+    if _should_skip_spotify_sync(user, force=force):
+        next_sync = _next_sync_at(user)
+        return {
+            "message": "Spotify sync skipped; recent sync is still fresh.",
+            "skipped": True,
+            "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
+            "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
+        }
+
+    access_token = get_valid_spotify_token(user_email, repos.users)
+    if not access_token:
+        raise PermissionError("Por favor, reconecta Spotify.")
+
+    sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
+    user_id = user["_id"]
+    processed = defaultdict(int)
+    snapshot = repos.spotify_sync_snapshots.create(user_id, "spotify_full_sync")
+    snapshot_id = snapshot.get("id") or snapshot.get("_id")
+
+    try:
+        profile = sp.current_user()
+        repos.spotify_profiles.upsert_for_user(user_id, profile)
+        processed["profile"] += 1
+    except Exception:
+        logger.exception("Failed to sync Spotify profile")
+
+    for time_range, strength in (("short_term", 0.82), ("medium_term", 0.72), ("long_term", 0.62)):
+        try:
+            for item in sp.current_user_top_tracks(limit=50, time_range=time_range).get("items", []):
+                _record_signal(repos, user_id, "top_track", "song", _track_payload(item), strength, {"timeRange": time_range})
+                processed[f"top_tracks_{time_range}"] += 1
+        except Exception:
+            logger.exception("Failed to sync top tracks %s", time_range)
+
+        try:
+            for item in sp.current_user_top_artists(limit=50, time_range=time_range).get("items", []):
+                _record_signal(repos, user_id, "top_artist", "artist", _artist_payload(item), strength, {"timeRange": time_range})
+                processed[f"top_artists_{time_range}"] += 1
+        except Exception:
+            logger.exception("Failed to sync top artists %s", time_range)
+
+    try:
+        for item in sp.current_user_recently_played(limit=50).get("items", []):
+            track = item.get("track") or {}
+            played_at = item.get("played_at")
+            _record_signal(repos, user_id, "recent_play", "song", _track_payload(track), 0.25, {"playedAt": played_at, "context": item.get("context")}, played_at)
+            processed["recently_played"] += 1
+    except Exception:
+        logger.exception("Failed to sync recently played")
+
+    try:
+        for item in _spotify_paged_items(sp, sp.current_user_saved_tracks(limit=50)):
+            track = item.get("track") or {}
+            _record_signal(repos, user_id, "saved_track", "song", _track_payload(track), 0.68, {"addedAt": item.get("added_at")}, item.get("added_at"))
+            processed["saved_tracks"] += 1
+    except Exception:
+        logger.exception("Failed to sync saved tracks")
+
+    try:
+        for item in _spotify_paged_items(sp, sp.current_user_saved_albums(limit=50)):
+            album = item.get("album") or {}
+            _record_signal(repos, user_id, "saved_album", "album", _album_payload(album), 0.72, {"addedAt": item.get("added_at")}, item.get("added_at"))
+            processed["saved_albums"] += 1
+    except Exception:
+        logger.exception("Failed to sync saved albums")
+
+    try:
+        page = sp.current_user_followed_artists(limit=50).get("artists", {})
+        while page:
+            for item in page.get("items", []) or []:
+                _record_signal(repos, user_id, "followed_artist", "artist", _artist_payload(item), 0.76)
+                processed["followed_artists"] += 1
+            if not page.get("next"):
+                break
+            page = sp.next(page)
+    except Exception:
+        logger.exception("Failed to sync followed artists")
+
+    now = datetime.now(timezone.utc).isoformat()
+    repos.spotify_sync_snapshots.complete(snapshot_id, sum(processed.values()))
+    repos.users.update_by_id(user_id, {"$set": {"last_spotify_sync_at": now}})
+    user = repos.users.find_by_id(user_id) or user
+    if cache:
+        cache.delete_prefix(f"taste_wall:{user_id}:")
+        cache.delete(_sync_lock_key(user_id))
+    _invalidate_premium_caches(user_id)
+    safe_recompute_taste_profile(repos, user, logger)
+    return {"message": "Spotify sync completed.", "processed": dict(processed), "lastSpotifySyncAt": now}
+
+
 @bp.route("/spotify/sync", methods=["POST"])
 @jwt_required()
 @rate_limit(10)
 def spotify_sync():
-    snapshot_id = None
     try:
         repos = _get_repos()
         user_email = get_jwt_identity()
@@ -178,107 +324,53 @@ def spotify_sync():
 
         force = request.args.get("force") == "true"
         if _should_skip_spotify_sync(user, force=force):
+            next_sync = _next_sync_at(user)
             return jsonify({
                 "message": "Spotify sync skipped; recent sync is still fresh.",
                 "skipped": True,
                 "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
-                "nextSpotifySyncAt": _next_sync_at(user).isoformat(),
+                "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
             }), 200
 
         access_token = get_valid_spotify_token(user_email, repos.users)
         if not access_token:
             return jsonify({"message": "Por favor, reconecta Spotify."}), 401
 
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        user_id = user["_id"]
-        processed = defaultdict(int)
-        snapshot = repos.spotify_sync_snapshots.create(user_id, "spotify_full_sync")
-        snapshot_id = snapshot.get("id") or snapshot.get("_id")
+        job = _enqueue_spotify_sync(user, user_email, force=force)
+        if job:
+            return jsonify({"message": "Spotify sync queued.", "queued": True, **_serialize_sync_job(job)}), 202
 
-        try:
-            profile = sp.current_user()
-            repos.spotify_profiles.upsert_for_user(user_id, profile)
-            processed["profile"] += 1
-        except Exception:
-            logger.exception("Failed to sync Spotify profile")
-
-        for time_range, strength in (("short_term", 0.82), ("medium_term", 0.72), ("long_term", 0.62)):
-            try:
-                for item in sp.current_user_top_tracks(limit=50, time_range=time_range).get("items", []):
-                    _record_signal(repos, user_id, "top_track", "song", _track_payload(item), strength, {"timeRange": time_range})
-                    processed[f"top_tracks_{time_range}"] += 1
-            except Exception:
-                logger.exception("Failed to sync top tracks %s", time_range)
-
-            try:
-                for item in sp.current_user_top_artists(limit=50, time_range=time_range).get("items", []):
-                    _record_signal(repos, user_id, "top_artist", "artist", _artist_payload(item), strength, {"timeRange": time_range})
-                    processed[f"top_artists_{time_range}"] += 1
-            except Exception:
-                logger.exception("Failed to sync top artists %s", time_range)
-
-        try:
-            for item in sp.current_user_recently_played(limit=50).get("items", []):
-                track = item.get("track") or {}
-                played_at = item.get("played_at")
-                _record_signal(repos, user_id, "recent_play", "song", _track_payload(track), 0.25, {"playedAt": played_at, "context": item.get("context")}, played_at)
-                processed["recently_played"] += 1
-        except Exception:
-            logger.exception("Failed to sync recently played")
-
-        try:
-            for item in _spotify_paged_items(sp, sp.current_user_saved_tracks(limit=50)):
-                track = item.get("track") or {}
-                _record_signal(repos, user_id, "saved_track", "song", _track_payload(track), 0.68, {"addedAt": item.get("added_at")}, item.get("added_at"))
-                processed["saved_tracks"] += 1
-        except Exception:
-            logger.exception("Failed to sync saved tracks")
-
-        try:
-            for item in _spotify_paged_items(sp, sp.current_user_saved_albums(limit=50)):
-                album = item.get("album") or {}
-                _record_signal(repos, user_id, "saved_album", "album", _album_payload(album), 0.72, {"addedAt": item.get("added_at")}, item.get("added_at"))
-                processed["saved_albums"] += 1
-        except Exception:
-            logger.exception("Failed to sync saved albums")
-
-        try:
-            page = sp.current_user_followed_artists(limit=50).get("artists", {})
-            while page:
-                for item in page.get("items", []) or []:
-                    _record_signal(repos, user_id, "followed_artist", "artist", _artist_payload(item), 0.76)
-                    processed["followed_artists"] += 1
-                if not page.get("next"):
-                    break
-                page = sp.next(page)
-        except Exception:
-            logger.exception("Failed to sync followed artists")
-
-        now = datetime.now(timezone.utc).isoformat()
-        repos.spotify_sync_snapshots.complete(snapshot_id, sum(processed.values()))
-        repos.users.update_by_id(user_id, {"$set": {"last_spotify_sync_at": now}})
-        user = repos.users.find_by_id(user_id) or user
-        cache = current_app.extensions.get("cache")
-        if cache:
-            cache.delete_prefix(f"taste_wall:{user_id}:")
-        _invalidate_premium_caches(user_id)
-        safe_recompute_taste_profile(repos, user, logger)
-        return jsonify({"message": "Spotify sync completed.", "processed": dict(processed), "lastSpotifySyncAt": now}), 200
+        result = perform_spotify_sync(repos, user_email, cache=current_app.extensions.get("cache"), force=force)
+        return jsonify(result), 200
 
     except spotipy.exceptions.SpotifyException as error:
         logger.exception("Spotify sync failed")
-        try:
-            repos.spotify_sync_snapshots.fail(snapshot_id, error.msg or "Spotify sync failed.")
-        except Exception:
-            pass
         return jsonify({"message": error.msg or "Spotify sync failed."}), error.http_status or 500
+    except PermissionError as error:
+        return jsonify({"message": str(error)}), 401
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 404
     except Exception:
         logger.exception("Error during Spotify sync")
-        try:
-            repos.spotify_sync_snapshots.fail(snapshot_id, "Error al sincronizar Spotify.")
-        except Exception:
-            pass
         return internal_error("Error al sincronizar Spotify.")
+
+
+@bp.route("/spotify/sync/status/<job_id>", methods=["GET"])
+@jwt_required()
+@rate_limit(60)
+def spotify_sync_status(job_id):
+    repos = _get_repos()
+    user = repos.users.find_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    job = fetch_job(current_app.config.get("REDIS_URL"), job_id)
+    payload = _serialize_sync_job(job)
+    if not payload:
+        return jsonify({"message": "Sync job not found."}), 404
+    if str(payload.get("userId")) != str(user["_id"]):
+        return jsonify({"message": "No autorizado."}), 403
+    return jsonify(payload), 200
 
 
 @bp.route("/spotify/import", methods=["POST"])

@@ -17,6 +17,7 @@ PyJWT==2.9.0
 python-dotenv==1.0.1
 requests==2.32.3
 redis==5.2.1
+rq==2.1.0
 spotipy==2.24.0
 urllib3==2.2.3
 Werkzeug==3.0.4

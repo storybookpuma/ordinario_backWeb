@@ -321,7 +321,12 @@ def like_comment(entity_type, entity_id, comment_id):
             })
             liked = True
 
-        updated = serialize_public_comment(repos.comments.find_by_id(comment_id), entity_type)
+        if liked:
+            comment["liked_by"] = [*liked_by, user_id]
+        else:
+            comment["liked_by"] = [uid for uid in liked_by if uid != user_id]
+        comment["likes"] = len(comment["liked_by"])
+        updated = serialize_public_comment(comment, entity_type)
         _invalidate_comments_cache(entity_type, entity_obj_id)
         return jsonify({"message": "Like actualizado.", "comment": updated, "liked": liked}), 200
 
