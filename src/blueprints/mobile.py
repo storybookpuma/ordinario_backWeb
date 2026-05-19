@@ -462,23 +462,27 @@ def _build_db_home(repos, user):
 
     following_ids = user.get("following", [])
     relevant_ids = list(set(following_ids + [str(user["_id"])]))
-    activity_rows = repos.ratings.client.rpc("activity_feed", {
-        "p_user_ids": relevant_ids,
-        "p_limit": 10,
-    })
-    activity = [{
-        "type": row.get("type"),
-        "entityType": row.get("entity_type"),
-        "entityId": row.get("entity_id"),
-        "username": row.get("username") or "Usuario",
-        "userPhoto": row.get("user_photo"),
-        "text": row.get("text"),
-        "rating": row.get("rating"),
-        "name": row.get("name"),
-        "image": row.get("image"),
-        "artist": row.get("artist"),
-        "timestamp": row.get("occurred_at"),
-    } for row in activity_rows]
+    activity = []
+    try:
+        activity_rows = repos.ratings.client.rpc("activity_feed", {
+            "p_user_ids": relevant_ids,
+            "p_limit": 10,
+        })
+        activity = [{
+            "type": row.get("type"),
+            "entityType": row.get("entity_type"),
+            "entityId": row.get("entity_id"),
+            "username": row.get("username") or "Usuario",
+            "userPhoto": row.get("user_photo"),
+            "text": row.get("text"),
+            "rating": row.get("rating"),
+            "name": row.get("name"),
+            "image": row.get("image"),
+            "artist": row.get("artist"),
+            "timestamp": row.get("occurred_at"),
+        } for row in activity_rows]
+    except Exception:
+        current_app.logger.warning("Activity feed RPC failed in mobile_home fallback")
 
     return {
         "albums": albums[:20],
