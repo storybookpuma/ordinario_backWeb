@@ -12,7 +12,7 @@ from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v3"
+MOBILE_CACHE_VERSION = "v4"
 
 
 def _repos():
@@ -171,6 +171,57 @@ def _spotify_image(images):
     return (images or [{}])[0].get("url")
 
 
+def _album_track_payload(track):
+    if not track or not track.get("id"):
+        return None
+    return {
+        "id": track.get("id"),
+        "name": track.get("name"),
+        "duration_ms": track.get("duration_ms") or 0,
+        "preview_url": track.get("preview_url"),
+        "url": (track.get("external_urls") or {}).get("spotify"),
+        "track_number": track.get("track_number"),
+        "disc_number": track.get("disc_number", 1),
+        "artists": [artist.get("name") for artist in (track.get("artists") or []) if artist.get("name")],
+        "artist_ids": [artist.get("id") for artist in (track.get("artists") or []) if artist.get("id")],
+    }
+
+
+def _spotify_album_tracks(sp, album):
+    tracks = []
+    page = (album or {}).get("tracks") or {}
+    while page:
+        for track in page.get("items", []) or []:
+            payload = _album_track_payload(track)
+            if payload:
+                tracks.append(payload)
+        if not page.get("next"):
+            break
+        page = sp.next(page)
+    return tracks
+
+
+def _spotify_release_card(album):
+    artists = album.get("artists") or []
+    artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+    return {
+        "id": album.get("id"),
+        "entityId": album.get("id"),
+        "entityType": "album",
+        "name": album.get("name"),
+        "title": album.get("name"),
+        "image": _spotify_image(album.get("images")),
+        "cover_image": _spotify_image(album.get("images")),
+        "artist": ", ".join(artist_names),
+        "artists": artist_names,
+        "url": (album.get("external_urls") or {}).get("spotify"),
+        "release_date": album.get("release_date"),
+        "total_tracks": album.get("total_tracks"),
+        "album_group": album.get("album_group"),
+        "album_type": album.get("album_type"),
+    }
+
+
 def _upsert_resolved_entity(repos, entity_type, entity_id, name, image=None, artist=None, album=None, spotify_url=None, metadata=None):
     return repos.music_entities.upsert(
         entity_type,
@@ -228,6 +279,7 @@ def _resolve_music_entity(repos, entity_type, entity_id, access_token=None, exis
             album = sp.album(entity_id)
             artists = album.get("artists") or []
             artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+            tracks = _spotify_album_tracks(sp, album)
             metadata.update({
                 "spotifyId": entity_id,
                 "total_tracks": album.get("total_tracks"),
@@ -235,6 +287,7 @@ def _resolve_music_entity(repos, entity_type, entity_id, access_token=None, exis
                 "release_date": album.get("release_date"),
                 "albumType": album.get("album_type"),
                 "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
+                "tracks": tracks,
             })
             return _upsert_resolved_entity(
                 repos,
@@ -266,6 +319,100 @@ def _resolve_music_entity(repos, entity_type, entity_id, access_token=None, exis
     except Exception:
         current_app.logger.debug("Entity resolution failed for %s:%s", entity_type, entity_id, exc_info=True)
     return row
+
+
+def _ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
+    metadata = (row or {}).get("metadata") or {}
+    total_tracks = metadata.get("total_tracks") or metadata.get("totalTracks") or 0
+    tracks = metadata.get("tracks") or []
+    if tracks and (not total_tracks or len(tracks) >= int(total_tracks)):
+        return row
+    if not access_token:
+        return row
+    try:
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout)
+        album = sp.album(entity_id)
+        artists = album.get("artists") or []
+        artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+        metadata.update({
+            "spotifyId": entity_id,
+            "total_tracks": album.get("total_tracks"),
+            "totalTracks": album.get("total_tracks"),
+            "release_date": album.get("release_date"),
+            "albumType": album.get("album_type"),
+            "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
+            "tracks": _spotify_album_tracks(sp, album),
+        })
+        return _upsert_resolved_entity(
+            repos,
+            "album",
+            entity_id,
+            album.get("name"),
+            image=_spotify_image(album.get("images")),
+            artist=", ".join(artist_names),
+            spotify_url=(album.get("external_urls") or {}).get("spotify"),
+            metadata=metadata,
+        )
+    except Exception:
+        current_app.logger.debug("Album track enrichment failed for %s", entity_id, exc_info=True)
+        return row
+
+
+def _artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
+    if not access_token:
+        return [], []
+    try:
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=6)
+        page = sp.artist_albums(artist_id, album_type="album,single", limit=50)
+        releases = []
+        seen = set()
+        while page and len(releases) < max_items:
+            for album in page.get("items", []) or []:
+                card = _spotify_release_card(album)
+                if not card.get("id") or not _is_displayable_card(card):
+                    continue
+                dedupe_key = (
+                    (card.get("name") or "").strip().lower(),
+                    (card.get("album_group") or card.get("album_type") or "").strip().lower(),
+                    str(card.get("release_date") or "")[:4],
+                )
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                releases.append(card)
+                if len(releases) >= max_items:
+                    break
+            if not page.get("next") or len(releases) >= max_items:
+                break
+            page = sp.next(page)
+
+        for card in releases[:60]:
+            existing = repos.music_entities.find("album", card.get("id"))
+            metadata = (existing or {}).get("metadata") or {}
+            metadata.update({
+                "spotifyId": card.get("id"),
+                "release_date": card.get("release_date"),
+                "total_tracks": card.get("total_tracks"),
+                "album_group": card.get("album_group"),
+                "albumType": card.get("album_type"),
+                "artist_ids": [artist_id],
+            })
+            repos.music_entities.upsert(
+                "album",
+                card.get("id"),
+                card.get("name"),
+                image=card.get("image"),
+                artist=card.get("artist"),
+                spotify_url=card.get("url"),
+                metadata=metadata,
+            )
+
+        albums = [release for release in releases if release.get("album_group") == "album"]
+        singles = [release for release in releases if release.get("album_group") in ("single", "appears_on", "compilation")]
+        return albums, singles
+    except Exception:
+        current_app.logger.debug("Artist releases enrichment failed for %s", artist_id, exc_info=True)
+        return [], []
 
 
 def _is_displayable_card(card):
@@ -499,23 +646,25 @@ def _build_db_home(repos, user):
 
 def _build_entity_public_payload(repos, entity_type, entity_id, access_token=None):
     row = _resolve_music_entity(repos, entity_type, entity_id, access_token=access_token)
+    if entity_type == "album":
+        row = _ensure_album_tracks(repos, row, entity_id, access_token)
     detail = _entity_detail(row, entity_type, entity_id)
     detail.update(_rating_summary(repos, entity_type, entity_id))
     detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
 
     if entity_type == "artist":
-        albums = []
+        albums, singles = _artist_releases_from_spotify(repos, entity_id, access_token)
         artist_name = detail.get("name")
-        if artist_name and not artist_name.startswith("Unknown"):
+        if not albums and artist_name and not artist_name.startswith("Unknown"):
             album_rows = repos.music_entities.client.select(
                 repos.music_entities.table,
                 entity_type="album",
                 artist_ilike=f"%{artist_name}%",
                 order="updated_at.desc",
-                limit=get_int_arg("albumLimit", 12, minimum=0, maximum=25),
+                limit=get_int_arg("albumLimit", 24, minimum=0, maximum=50),
             )
             albums = [card for card in (_entity_card(album) for album in album_rows) if _is_displayable_card(card)]
-        return {"artist": detail, "albums": albums}
+        return {"artist": detail, "albums": albums, "singles": singles}
     return {entity_type: detail}
 
 
