@@ -61,7 +61,7 @@ def _invalidate_comments_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
-        cache.delete_prefix("mobile:entity:")
+        cache.delete_prefix("mobile:entity")
 
 
 @bp.route("/comments", methods=["POST"])

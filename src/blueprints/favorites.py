@@ -31,7 +31,7 @@ def _invalidate_profile_caches(user_id):
     cache.delete(_favorites_cache_key(user_id))
     cache.delete_prefix(f"taste_wall:{user_id}:")
     invalidate_user_home_caches(cache, user_id)
-    cache.delete_prefix("mobile:entity:")
+    cache.delete_prefix("mobile:entity")
     cache.delete_prefix(f"entity_state:{user_id}:")
     cache.delete(f"profile_details:{user_id}")
 

@@ -1,6 +1,9 @@
-from flask import Blueprint, jsonify, current_app
+from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from copy import deepcopy
+import os
 import spotipy
+from spotipy.oauth2 import SpotifyClientCredentials
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
@@ -15,6 +18,19 @@ def _repos():
 
 def _cache():
     return current_app.extensions.get("cache")
+
+
+def _spotify_app_token():
+    client_id = os.getenv("SPOTIFY_CLIENT_ID")
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return None
+    try:
+        manager = SpotifyClientCredentials(client_id=client_id, client_secret=client_secret)
+        return manager.get_access_token(as_dict=False)
+    except Exception:
+        current_app.logger.exception("Could not get Spotify app token")
+        return None
 
 
 def _session_user(repos):
@@ -450,6 +466,43 @@ def _build_db_home(repos, user):
         "degraded": True,
     }
 
+
+def _build_entity_public_payload(repos, entity_type, entity_id, access_token=None):
+    row = _resolve_music_entity(repos, entity_type, entity_id, access_token=access_token)
+    detail = _entity_detail(row, entity_type, entity_id)
+    detail.update(_rating_summary(repos, entity_type, entity_id))
+    detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
+
+    if entity_type == "artist":
+        albums = []
+        artist_name = detail.get("name")
+        if artist_name and not artist_name.startswith("Unknown"):
+            album_rows = repos.music_entities.client.select(
+                repos.music_entities.table,
+                entity_type="album",
+                artist_ilike=f"%{artist_name}%",
+                order="updated_at.desc",
+                limit=get_int_arg("albumLimit", 12, minimum=0, maximum=25),
+            )
+            albums = [card for card in (_entity_card(album) for album in album_rows) if _is_displayable_card(card)]
+        return {"artist": detail, "albums": albums}
+    return {entity_type: detail}
+
+
+def _backfill_authorized():
+    secret = os.getenv("BACKFILL_SECRET")
+    provided = request.headers.get("X-Backfill-Secret")
+    return bool(secret and provided and provided == secret)
+
+
+def _candidate_incomplete_rows(repos, scan_limit):
+    rows = []
+    for entity_type in ("song", "album", "artist"):
+        for row in repos.music_entities.recent_by_type(entity_type, limit=scan_limit):
+            if _is_incomplete_entity(row, entity_type, row.get("spotify_id")):
+                rows.append(row)
+    return rows
+
 @bp.route("/mobile/home", methods=["GET"])
 @jwt_required()
 @rate_limit(120)
@@ -509,42 +562,24 @@ def mobile_entity(entity_type, entity_id):
     user = _basic_user(repos)
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    cache = _cache()
     user_id = user.get("_id") or user.get("id")
-    cache_key = f"mobile:entity:{MOBILE_CACHE_VERSION}:{user_id}:{entity_type}:{entity_id}"
-    cached = cache.get(cache_key) if cache else None
-    if cached is not None:
-        return jsonify(cached), 200
+    cache = _cache()
+    public_cache_key = f"mobile:entity_public:{MOBILE_CACHE_VERSION}:{entity_type}:{entity_id}"
 
     try:
         email = get_jwt_identity()
         access_token = get_valid_spotify_token(email, repos.users)
-        row = _resolve_music_entity(repos, entity_type, entity_id, access_token=access_token)
+        public_payload = cache.get(public_cache_key) if cache else None
+        if public_payload is None:
+            public_payload = _build_entity_public_payload(repos, entity_type, entity_id, access_token=access_token)
+            if cache:
+                cache.set(public_cache_key, public_payload, ttl=600)
 
-        detail = _entity_detail(row, entity_type, entity_id)
-        summary = _rating_summary(repos, entity_type, entity_id)
-        detail.update(summary)
-        detail.update(_entity_state(repos, user, entity_type, entity_id))
-        detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
+        payload = deepcopy(public_payload)
+        detail = payload.get(entity_type)
+        if detail:
+            detail.update(_entity_state(repos, user, entity_type, entity_id))
 
-        if entity_type == "artist":
-            albums = []
-            artist_name = detail.get("name")
-            if artist_name:
-                album_rows = repos.music_entities.client.select(
-                    repos.music_entities.table,
-                    entity_type="album",
-                    artist_ilike=f"%{artist_name}%",
-                    order="updated_at.desc",
-                    limit=get_int_arg("albumLimit", 12, minimum=0, maximum=25),
-                )
-                albums = [card for card in (_entity_card(album) for album in album_rows) if _is_displayable_card(card)]
-            payload = {"artist": detail, "albums": albums}
-        else:
-            payload = {entity_type: detail}
-
-        if cache:
-            cache.set(cache_key, payload, ttl=300)
         return jsonify(payload), 200
     except Exception:
         current_app.logger.exception("Error loading mobile entity")
@@ -597,3 +632,62 @@ def mobile_premium_insights():
     except Exception:
         current_app.logger.exception("Error loading mobile premium insights")
         return internal_error("Error al cargar insights.")
+
+
+@bp.route("/mobile/admin/backfill-entities", methods=["POST"])
+@rate_limit(10)
+def mobile_backfill_entities():
+    if not _backfill_authorized():
+        return jsonify({"message": "No autorizado."}), 403
+
+    repos = _repos()
+    cache = _cache()
+    body = request.get_json(silent=True) or {}
+    limit = max(1, min(int(body.get("limit") or 25), 75))
+    scan_limit = max(limit, min(int(body.get("scanLimit") or 250), 750))
+    access_token = _spotify_app_token()
+    if not access_token:
+        return jsonify({"message": "Spotify app credentials unavailable."}), 503
+
+    attempted = 0
+    resolved = 0
+    failed = 0
+    resolved_entities = []
+    try:
+        for row in _candidate_incomplete_rows(repos, scan_limit):
+            if attempted >= limit:
+                break
+            entity_type = row.get("entity_type")
+            entity_id = row.get("spotify_id")
+            if not entity_type or not entity_id:
+                continue
+            attempted += 1
+            before_incomplete = _is_incomplete_entity(row, entity_type, entity_id)
+            updated = _resolve_music_entity(
+                repos,
+                entity_type,
+                entity_id,
+                access_token=access_token,
+                existing=row,
+                timeout=4,
+            )
+            after_incomplete = _is_incomplete_entity(updated, entity_type, entity_id)
+            if before_incomplete and not after_incomplete:
+                resolved += 1
+                resolved_entities.append({"entityType": entity_type, "entityId": entity_id})
+                if cache:
+                    cache.delete(f"mobile:entity_public:{MOBILE_CACHE_VERSION}:{entity_type}:{entity_id}")
+            else:
+                failed += 1
+
+        if cache and resolved:
+            cache.delete_prefix("mobile:home:v")
+        return jsonify({
+            "attempted": attempted,
+            "resolved": resolved,
+            "failed": failed,
+            "resolvedEntities": resolved_entities[:20],
+        }), 200
+    except Exception:
+        current_app.logger.exception("Error backfilling music entities")
+        return internal_error("Error al completar metadata.")
