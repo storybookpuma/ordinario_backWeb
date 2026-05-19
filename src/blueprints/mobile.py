@@ -1,13 +1,12 @@
 from flask import Blueprint, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from collections import Counter
 import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v2"
+MOBILE_CACHE_VERSION = "v3"
 
 
 def _repos():
@@ -106,61 +105,164 @@ def _entity_card(row):
     return base
 
 
-def _try_enrich_entity_image(repos, entity_type, entity_id, row):
-    """Lookup missing image from Spotify and persist to DB. Non-blocking — logs and swallows errors."""
+def _looks_like_raw_id(value):
+    if not value or not isinstance(value, str):
+        return True
+    trimmed = value.strip()
+    return len(trimmed) >= 18 and trimmed.replace("-", "").replace("_", "").isalnum()
+
+
+def _is_incomplete_entity(row, entity_type, entity_id):
+    if not row:
+        return True
+    name = row.get("name")
+    if not name or name == entity_id or _looks_like_raw_id(name):
+        return True
+    if not row.get("image"):
+        return True
+    if entity_type in ("song", "album") and not row.get("artist"):
+        return True
+    return False
+
+
+def _spotify_image(images):
+    return (images or [{}])[0].get("url")
+
+
+def _upsert_resolved_entity(repos, entity_type, entity_id, name, image=None, artist=None, album=None, spotify_url=None, metadata=None):
+    return repos.music_entities.upsert(
+        entity_type,
+        entity_id,
+        name or entity_id,
+        image=image,
+        artist=artist,
+        album=album,
+        spotify_url=spotify_url,
+        metadata=metadata or {},
+    )
+
+
+def _resolve_music_entity(repos, entity_type, entity_id, access_token=None, existing=None, timeout=3):
+    """Return a complete music entity row when possible, persisting Spotify metadata.
+    This is intentionally lazy: only incomplete rows trigger Spotify lookups.
+    """
+    row = existing if existing is not None else repos.music_entities.find(entity_type, entity_id)
+    if not _is_incomplete_entity(row, entity_type, entity_id):
+        return row
+    if not access_token:
+        return row
+
     try:
-        email = get_jwt_identity()
-        access_token = get_valid_spotify_token(email, repos.users)
-        if not access_token:
-            return
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=3)
-        image_url = None
-        metadata = row.get("metadata") or {}
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout)
+        metadata = (row or {}).get("metadata") or {}
 
         if entity_type == "song":
             track = sp.track(entity_id)
             album = track.get("album") or {}
-            image_url = (album.get("images") or [{}])[0].get("url")
-            if image_url:
-                metadata["duration_ms"] = track.get("duration_ms")
-                metadata["popularity"] = track.get("popularity")
-                metadata["preview_url"] = track.get("preview_url")
-        elif entity_type == "album":
-            album = sp.album(entity_id)
-            image_url = (album.get("images") or [{}])[0].get("url")
-            if image_url:
-                metadata["total_tracks"] = album.get("total_tracks")
-                metadata["release_date"] = album.get("release_date")
-        elif entity_type == "artist":
-            artist = sp.artist(entity_id)
-            image_url = (artist.get("images") or [{}])[0].get("url")
-            if image_url:
-                metadata["popularity"] = artist.get("popularity")
-                metadata["followers"] = (artist.get("followers") or {}).get("total")
-                metadata["genres"] = artist.get("genres", [])
-
-        if image_url:
-            repos.music_entities.upsert(
+            artists = track.get("artists") or []
+            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+            metadata.update({
+                "spotifyId": entity_id,
+                "duration_ms": track.get("duration_ms"),
+                "durationMs": track.get("duration_ms"),
+                "popularity": track.get("popularity"),
+                "preview_url": track.get("preview_url"),
+                "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
+                "album_id": album.get("id"),
+                "release_date": album.get("release_date"),
+            })
+            return _upsert_resolved_entity(
+                repos,
                 entity_type,
                 entity_id,
-                row.get("name") or entity_id,
-                image=image_url,
-                artist=row.get("artist"),
-                album=row.get("album"),
-                spotify_url=row.get("spotify_url"),
+                track.get("name"),
+                image=_spotify_image(album.get("images")),
+                artist=", ".join(artist_names),
+                album=album.get("name"),
+                spotify_url=(track.get("external_urls") or {}).get("spotify"),
+                metadata=metadata,
+            )
+        elif entity_type == "album":
+            album = sp.album(entity_id)
+            artists = album.get("artists") or []
+            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+            metadata.update({
+                "spotifyId": entity_id,
+                "total_tracks": album.get("total_tracks"),
+                "totalTracks": album.get("total_tracks"),
+                "release_date": album.get("release_date"),
+                "albumType": album.get("album_type"),
+                "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
+            })
+            return _upsert_resolved_entity(
+                repos,
+                entity_type,
+                entity_id,
+                album.get("name"),
+                image=_spotify_image(album.get("images")),
+                artist=", ".join(artist_names),
+                spotify_url=(album.get("external_urls") or {}).get("spotify"),
+                metadata=metadata,
+            )
+        elif entity_type == "artist":
+            artist = sp.artist(entity_id)
+            metadata.update({
+                "spotifyId": entity_id,
+                "popularity": artist.get("popularity"),
+                "followers": (artist.get("followers") or {}).get("total"),
+                "genres": artist.get("genres", []),
+            })
+            return _upsert_resolved_entity(
+                repos,
+                entity_type,
+                entity_id,
+                artist.get("name"),
+                image=_spotify_image(artist.get("images")),
+                spotify_url=(artist.get("external_urls") or {}).get("spotify"),
                 metadata=metadata,
             )
     except Exception:
-        current_app.logger.debug("Image enrichment failed for %s:%s", entity_type, entity_id)
+        current_app.logger.debug("Entity resolution failed for %s:%s", entity_type, entity_id, exc_info=True)
+    return row
+
+
+def _is_displayable_card(card):
+    name = card.get("name") or card.get("title")
+    return bool(name and not _looks_like_raw_id(name))
+
+
+def _resolve_rows_for_home(repos, entity_type, rows, access_token=None, max_resolve=0):
+    resolved = []
+    remaining_resolves = max_resolve
+    for row in rows:
+        candidate = row
+        if remaining_resolves > 0 and _is_incomplete_entity(row, entity_type, row.get("spotify_id")):
+            candidate = _resolve_music_entity(
+                repos,
+                entity_type,
+                row.get("spotify_id"),
+                access_token=access_token,
+                existing=row,
+                timeout=2,
+            )
+            remaining_resolves -= 1
+        card = _entity_card(candidate) if candidate else None
+        if card and _is_displayable_card(card):
+            resolved.append(card)
+    return resolved
 
 
 def _entity_detail(row, entity_type, entity_id):
     metadata = (row or {}).get("metadata") or {}
     artist_names = [part.strip() for part in ((row or {}).get("artist") or "").split(",") if part.strip()]
+    fallback_names = {"song": "Unknown Song", "album": "Unknown Album", "artist": "Unknown Artist"}
+    name = (row or {}).get("name")
+    if not name or name == entity_id or _looks_like_raw_id(name):
+        name = fallback_names.get(entity_type, "Unknown")
     if entity_type == "song":
         return {
             "id": entity_id,
-            "name": (row or {}).get("name") or entity_id,
+            "name": name,
             "artists": artist_names,
             "artist_ids": metadata.get("artist_ids") or [],
             "album": (row or {}).get("album"),
@@ -177,7 +279,7 @@ def _entity_detail(row, entity_type, entity_id):
     if entity_type == "album":
         return {
             "id": entity_id,
-            "name": (row or {}).get("name") or entity_id,
+            "name": name,
             "artists": artist_names,
             "artist_ids": metadata.get("artist_ids") or [],
             "cover_image": (row or {}).get("image"),
@@ -188,7 +290,7 @@ def _entity_detail(row, entity_type, entity_id):
         }
     return {
         "id": entity_id,
-        "name": (row or {}).get("name") or entity_id,
+        "name": name,
         "image": (row or {}).get("image"),
         "genres": metadata.get("genres", []),
         "popularity": metadata.get("popularity", 0),
@@ -196,10 +298,9 @@ def _entity_detail(row, entity_type, entity_id):
     }
 
 
-def _try_spotify_home(repos, user, user_email):
+def _try_spotify_home(access_token):
     """Attempt to build home feed from Spotify API with short timeout.
     Returns (payload, bool_spotify_success) or (None, False) on failure."""
-    access_token = get_valid_spotify_token(user_email, repos.users)
     if not access_token:
         return None, False
 
@@ -217,6 +318,7 @@ def _try_spotify_home(repos, user, user_email):
             "degraded": False,
         }
 
+        releases = []
         # New releases
         try:
             releases = sp.new_releases(limit=50, offset=0, country='US')['albums']['items']
@@ -288,24 +390,33 @@ def _try_spotify_home(repos, user, user_email):
         return None, False
 
 
+def _build_top_rated(repos):
+    results = []
+    for item in repos.ratings.top_rated("song", 10):
+        entity_id = item["_id"]
+        row = repos.music_entities.find("song", entity_id)
+        card = _entity_card(row) if row else {}
+        name = card.get("name") or item.get("name")
+        if not name or _looks_like_raw_id(name):
+            continue
+        results.append({
+            "entityId": entity_id,
+            "entityType": "song",
+            "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
+            "ratingCount": item["ratingCount"],
+            "name": name,
+            "image": card.get("image") or item.get("image"),
+            "artist": card.get("artist") or item.get("artist"),
+        })
+    return results
+
+
 def _build_db_home(repos, user):
     """Build home feed exclusively from database (read model fallback)."""
-    albums = [_entity_card(row) for row in repos.music_entities.recent_by_type("album", limit=40)]
-    artists = [_entity_card(row) for row in repos.music_entities.recent_by_type("artist", limit=40)]
-    songs = [_entity_card(row) for row in repos.music_entities.recent_by_type("song", limit=20)]
-
-    # Try to enrich missing images for songs (imported tracks often lack images)
-    _enrich_missing_images(repos, songs[:10])
-
-    top_rated = [{
-        "entityId": item["_id"],
-        "entityType": "song",
-        "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
-        "ratingCount": item["ratingCount"],
-        "name": item.get("name") or item["_id"],
-        "image": item.get("image"),
-        "artist": item.get("artist"),
-    } for item in repos.ratings.top_rated("song", 10)]
+    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=40))
+    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=40))
+    songs = _resolve_rows_for_home(repos, "song", repos.music_entities.recent_by_type("song", limit=20))
+    top_rated = _build_top_rated(repos)
 
     following_ids = user.get("following", [])
     relevant_ids = list(set(following_ids + [str(user["_id"])]))
@@ -339,18 +450,6 @@ def _build_db_home(repos, user):
         "degraded": True,
     }
 
-
-def _enrich_missing_images(repos, entities):
-    """Batch lookup missing images from Spotify for a list of entity cards.
-    Mutates entities in place with found images and persists to DB."""
-    missing = [e for e in entities if not e.get("image") and e.get("id")]
-    if not missing:
-        return
-    # We need a Spotify token to do lookups — skip if unavailable in this context
-    # This is a lightweight placeholder; full enrichment happens in /mobile/entity detail
-    pass
-
-
 @bp.route("/mobile/home", methods=["GET"])
 @jwt_required()
 @rate_limit(120)
@@ -367,8 +466,9 @@ def mobile_home():
 
     email = get_jwt_identity()
     try:
+        access_token = get_valid_spotify_token(email, repos.users)
         # Attempt hybrid: Spotify live for fresh data, DB fallback for resilience
-        spotify_payload, spotify_ok = _try_spotify_home(repos, user, email)
+        spotify_payload, spotify_ok = _try_spotify_home(access_token)
 
         if spotify_ok and spotify_payload:
             # Always enrich with DB data for sections Spotify can't provide
@@ -417,13 +517,9 @@ def mobile_entity(entity_type, entity_id):
         return jsonify(cached), 200
 
     try:
-        row = repos.music_entities.find(entity_type, entity_id)
-
-        # Lazy image enrichment: if entity has no image, try Spotify lookup and persist
-        if row and not row.get("image"):
-            _try_enrich_entity_image(repos, entity_type, entity_id, row)
-            # Re-fetch after potential update
-            row = repos.music_entities.find(entity_type, entity_id)
+        email = get_jwt_identity()
+        access_token = get_valid_spotify_token(email, repos.users)
+        row = _resolve_music_entity(repos, entity_type, entity_id, access_token=access_token)
 
         detail = _entity_detail(row, entity_type, entity_id)
         summary = _rating_summary(repos, entity_type, entity_id)
@@ -442,7 +538,7 @@ def mobile_entity(entity_type, entity_id):
                     order="updated_at.desc",
                     limit=get_int_arg("albumLimit", 12, minimum=0, maximum=25),
                 )
-                albums = [_entity_card(album) for album in album_rows]
+                albums = [card for card in (_entity_card(album) for album in album_rows) if _is_displayable_card(card)]
             payload = {"artist": detail, "albums": albums}
         else:
             payload = {entity_type: detail}
