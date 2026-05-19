@@ -79,6 +79,15 @@ class SupabaseUsersRepository:
         rows = self.client.select(self.table, id_in=",".join(ids))
         return [self._to_basic_user(user) for user in rows]
 
+    def recent_active_sessions(self, limit=25):
+        rows = self.client.select(
+            self.table,
+            columns="id,email,username,profile_picture,spotify_access_token,spotify_refresh_token,spotify_token_expires_at,plan,last_spotify_sync_at,last_taste_profile_computed_at",
+            order="updated_at.desc",
+            limit=limit,
+        )
+        return [self._to_basic_user(user) for user in rows]
+
     def _to_app_user(self, user):
         if not user:
             return None

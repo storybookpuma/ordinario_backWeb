@@ -69,6 +69,22 @@ class SupabaseRatingsRepository:
         return [self._to_app_rating(row) for row in rows]
 
     def top_rated(self, entity_type, limit=20):
+        try:
+            rows = self.client.rpc("top_rated_entities", {
+                "p_entity_type": entity_type,
+                "p_limit": limit,
+            }) or []
+            return [{
+                "_id": row["entity_id"],
+                "averageRating": row.get("average_rating") or 0,
+                "ratingCount": row.get("rating_count") or 0,
+                "name": row.get("name"),
+                "image": row.get("image"),
+                "artist": row.get("artist"),
+            } for row in rows]
+        except Exception:
+            pass
+
         rows = self.client.select(self.table, entity_type=entity_type, limit=1000)
         grouped = {}
         for row in rows:

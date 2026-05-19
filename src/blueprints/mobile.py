@@ -691,3 +691,52 @@ def mobile_backfill_entities():
     except Exception:
         current_app.logger.exception("Error backfilling music entities")
         return internal_error("Error al completar metadata.")
+
+
+@bp.route("/mobile/admin/prewarm", methods=["POST"])
+@rate_limit(10)
+def mobile_prewarm():
+    if not _backfill_authorized():
+        return jsonify({"message": "No autorizado."}), 403
+
+    repos = _repos()
+    cache = _cache()
+    body = request.get_json(silent=True) or {}
+    limit = max(1, min(int(body.get("limit") or 10), 50))
+    users = repos.users.recent_active_sessions(limit=limit)
+    warmed = 0
+    failed = 0
+
+    for user in users:
+        try:
+            cache_key = f"mobile:home:{MOBILE_CACHE_VERSION}:{user['_id']}"
+            if cache and cache.get(cache_key) is not None:
+                warmed += 1
+                continue
+            access_token = get_valid_spotify_token(user.get("email"), repos.users)
+            spotify_payload, spotify_ok = _try_spotify_home(access_token)
+            if spotify_ok and spotify_payload:
+                db_payload = _build_db_home(repos, user)
+                spotify_payload["topRated"] = db_payload["topRated"]
+                spotify_payload["activity"] = db_payload["activity"]
+                if not spotify_payload.get("albums"):
+                    spotify_payload["albums"] = db_payload["albums"]
+                    spotify_payload["moreAlbums"] = db_payload["moreAlbums"]
+                if not spotify_payload.get("artists"):
+                    spotify_payload["artists"] = db_payload["artists"]
+                    spotify_payload["moreArtists"] = db_payload["moreArtists"]
+                if not spotify_payload.get("recentlyListened"):
+                    spotify_payload["recentlyListened"] = db_payload["recentlyListened"]
+                payload = spotify_payload
+                ttl = 300
+            else:
+                payload = _build_db_home(repos, user)
+                ttl = 180
+            if cache:
+                cache.set(cache_key, payload, ttl=ttl)
+            warmed += 1
+        except Exception:
+            failed += 1
+            current_app.logger.exception("Failed to prewarm user home")
+
+    return jsonify({"attempted": len(users), "warmed": warmed, "failed": failed}), 200

@@ -55,13 +55,19 @@ class SupabaseCommentsRepository:
         )
 
     def count_for_entity(self, entity_type, entity_id):
-        return len(self.client.select(
-            self.comments_table,
-            entity_type=entity_type,
-            entity_id=str(entity_id),
-            parent_id="is.null",
-            columns="id",
-        ))
+        try:
+            return int(self.client.rpc("entity_comment_count", {
+                "p_entity_type": entity_type,
+                "p_entity_id": str(entity_id),
+            }) or 0)
+        except Exception:
+            return len(self.client.select(
+                self.comments_table,
+                entity_type=entity_type,
+                entity_id=str(entity_id),
+                parent_id="is.null",
+                columns="id",
+            ))
 
     def list_replies(self, parent_id):
         rows = self.client.select(
