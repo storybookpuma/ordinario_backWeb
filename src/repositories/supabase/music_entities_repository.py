@@ -40,3 +40,17 @@ class SupabaseMusicEntitiesRepository:
             order="updated_at.desc",
             limit=limit,
         )
+
+    def releases_for_artist(self, artist_name, release_type="albums", limit=30, offset=0):
+        if not artist_name:
+            return []
+        album_group_filter = "eq.album" if release_type == "albums" else "in.(single,appears_on,compilation)"
+        return self.client.select(
+            self.table,
+            entity_type="album",
+            artist_ilike=f"%{artist_name}%",
+            order="updated_at.desc",
+            limit=limit,
+            offset=offset,
+            raw_filters={"metadata->>album_group": album_group_filter},
+        )

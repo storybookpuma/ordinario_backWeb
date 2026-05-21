@@ -15,8 +15,10 @@ class SupabaseRestClient:
         rows = self.select(table, limit=1, **filters)
         return rows[0] if rows else None
 
-    def select(self, table, limit=None, order=None, offset=None, columns=None, **filters):
+    def select(self, table, limit=None, order=None, offset=None, columns=None, raw_filters=None, **filters):
         params = self._eq_filters(filters)
+        if raw_filters:
+            params.update(raw_filters)
         if limit is not None:
             params["limit"] = str(limit)
         if offset is not None:
