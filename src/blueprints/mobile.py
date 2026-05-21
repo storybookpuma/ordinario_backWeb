@@ -12,7 +12,7 @@ from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v4"
+MOBILE_CACHE_VERSION = "v5"
 
 
 def _repos():
@@ -358,6 +358,78 @@ def _ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
         return row
 
 
+def _upsert_release_cards(repos, artist_id, releases, limit=20):
+    for card in releases[:limit]:
+        existing = repos.music_entities.find("album", card.get("id"))
+        metadata = (existing or {}).get("metadata") or {}
+        metadata.update({
+            "spotifyId": card.get("id"),
+            "release_date": card.get("release_date"),
+            "total_tracks": card.get("total_tracks"),
+            "album_group": card.get("album_group"),
+            "albumType": card.get("album_type"),
+            "artist_ids": [artist_id],
+        })
+        repos.music_entities.upsert(
+            "album",
+            card.get("id"),
+            card.get("name"),
+            image=card.get("image"),
+            artist=card.get("artist"),
+            spotify_url=card.get("url"),
+            metadata=metadata,
+        )
+
+
+def _artist_release_page_from_spotify(repos, artist_id, access_token, release_type="albums", limit=30, offset=0):
+    if not access_token:
+        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
+    album_type = "single" if release_type == "singles" else "album"
+    try:
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=6)
+        page = sp.artist_albums(artist_id, album_type=album_type, limit=limit, offset=offset)
+        releases = []
+        seen = set()
+        for album in page.get("items", []) or []:
+            card = _spotify_release_card(album)
+            if not card.get("id") or not _is_displayable_card(card):
+                continue
+            dedupe_key = (
+                (card.get("name") or "").strip().lower(),
+                str(card.get("release_date") or "")[:4],
+            )
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            releases.append(card)
+
+        try:
+            _upsert_release_cards(repos, artist_id, releases, limit=min(len(releases), 12))
+        except Exception:
+            current_app.logger.debug("Artist release page persist failed for %s", artist_id, exc_info=True)
+        next_offset = offset + limit if page.get("next") else None
+        return {
+            "releases": releases,
+            "nextOffset": next_offset,
+            "hasMore": bool(page.get("next")),
+            "total": page.get("total") or offset + len(releases),
+        }
+    except Exception:
+        current_app.logger.debug("Artist release page failed for %s", artist_id, exc_info=True)
+        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
+
+
+def _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=8):
+    albums_page = _artist_release_page_from_spotify(repos, artist_id, access_token, "albums", limit=per_type, offset=0)
+    singles_page = _artist_release_page_from_spotify(repos, artist_id, access_token, "singles", limit=per_type, offset=0)
+    return {
+        "albums": albums_page["releases"][:per_type],
+        "singles": singles_page["releases"][:per_type],
+        "albumCount": albums_page.get("total", len(albums_page["releases"])),
+        "singleCount": singles_page.get("total", len(singles_page["releases"])),
+    }
+
+
 def _artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
     if not access_token:
         return [], []
@@ -386,26 +458,7 @@ def _artist_releases_from_spotify(repos, artist_id, access_token, max_items=100)
                 break
             page = sp.next(page)
 
-        for card in releases[:60]:
-            existing = repos.music_entities.find("album", card.get("id"))
-            metadata = (existing or {}).get("metadata") or {}
-            metadata.update({
-                "spotifyId": card.get("id"),
-                "release_date": card.get("release_date"),
-                "total_tracks": card.get("total_tracks"),
-                "album_group": card.get("album_group"),
-                "albumType": card.get("album_type"),
-                "artist_ids": [artist_id],
-            })
-            repos.music_entities.upsert(
-                "album",
-                card.get("id"),
-                card.get("name"),
-                image=card.get("image"),
-                artist=card.get("artist"),
-                spotify_url=card.get("url"),
-                metadata=metadata,
-            )
+        _upsert_release_cards(repos, artist_id, releases, limit=60)
 
         albums = [release for release in releases if release.get("album_group") == "album"]
         singles = [release for release in releases if release.get("album_group") in ("single", "appears_on", "compilation")]
@@ -653,7 +706,11 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
     detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
 
     if entity_type == "artist":
-        albums, singles = _artist_releases_from_spotify(repos, entity_id, access_token)
+        preview = _artist_release_preview_from_spotify(repos, entity_id, access_token, per_type=8)
+        albums = preview["albums"]
+        singles = preview["singles"]
+        album_count = preview["albumCount"]
+        single_count = preview["singleCount"]
         artist_name = detail.get("name")
         if not albums and artist_name and not artist_name.startswith("Unknown"):
             album_rows = repos.music_entities.client.select(
@@ -664,7 +721,8 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
                 limit=get_int_arg("albumLimit", 24, minimum=0, maximum=50),
             )
             albums = [card for card in (_entity_card(album) for album in album_rows) if _is_displayable_card(card)]
-        return {"artist": detail, "albums": albums, "singles": singles}
+            album_count = len(albums)
+        return {"artist": detail, "albums": albums, "singles": singles, "albumCount": album_count, "singleCount": single_count}
     return {entity_type: detail}
 
 
@@ -801,7 +859,7 @@ def mobile_home():
 
     email = get_jwt_identity()
     try:
-        access_token = get_valid_spotify_token(email, repos.users)
+        access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
         # Attempt hybrid: Spotify live for fresh data, DB fallback for resilience
         spotify_payload, spotify_ok = _try_spotify_home(access_token)
 
@@ -880,7 +938,7 @@ def mobile_entity(entity_type, entity_id):
 
     try:
         email = get_jwt_identity()
-        access_token = get_valid_spotify_token(email, repos.users)
+        access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
         public_payload = cache.get(public_cache_key) if cache else None
         public_cache_hit = public_payload is not None
         if public_payload is None:
@@ -898,6 +956,45 @@ def mobile_entity(entity_type, entity_id):
     except Exception:
         current_app.logger.exception("Error loading mobile entity")
         return internal_error("Error al cargar detalle.")
+
+
+@bp.route("/mobile/entity/artist/<artist_id>/releases", methods=["GET"])
+@jwt_required()
+@rate_limit(180)
+def mobile_artist_releases(artist_id):
+    started = now_ms()
+    release_type = request.args.get("type", "albums")
+    if release_type not in ("albums", "singles"):
+        return json_error("Tipo de lanzamiento inválido.", 400, code="invalid_release_type")
+    limit = get_int_arg("limit", 30, minimum=1, maximum=50)
+    offset = get_int_arg("offset", 0, minimum=0, maximum=1000)
+
+    repos = _repos()
+    user = _basic_user(repos)
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    cache = _cache()
+    cache_key = f"mobile:artist_releases:{MOBILE_CACHE_VERSION}:{artist_id}:{release_type}:{limit}:{offset}"
+    cached = cache.get(cache_key) if cache else None
+    if cached is not None:
+        log_perf("mobile_artist_releases", duration_ms=elapsed_ms(started), cache_hit=True, release_type=release_type)
+        return jsonify(cached), 200
+
+    try:
+        email = get_jwt_identity()
+        access_token = get_valid_spotify_token(email, repos.users)
+        payload = _artist_release_page_from_spotify(repos, artist_id, access_token, release_type=release_type, limit=limit, offset=offset)
+        payload["type"] = release_type
+        payload["limit"] = limit
+        payload["offset"] = offset
+        if cache:
+            cache.set(cache_key, payload, ttl=1800)
+        log_perf("mobile_artist_releases", duration_ms=elapsed_ms(started), cache_hit=False, release_type=release_type)
+        return jsonify(payload), 200
+    except Exception:
+        current_app.logger.exception("Error loading mobile artist releases")
+        return internal_error("Error al cargar lanzamientos.")
 
 
 @bp.route("/mobile/premium/insights", methods=["GET"])
