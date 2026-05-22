@@ -13,7 +13,7 @@ from ..utils.jobs import create_queue
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v5"
+MOBILE_CACHE_VERSION = "v6"
 
 
 def _repos():
@@ -360,7 +360,8 @@ def _ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
 
 
 def _upsert_release_cards(repos, artist_id, releases, limit=20):
-    for card in releases[:limit]:
+    cards = releases[:limit]
+    for card in cards:
         existing = repos.music_entities.find("album", card.get("id"))
         metadata = (existing or {}).get("metadata") or {}
         metadata.update({
@@ -380,6 +381,8 @@ def _upsert_release_cards(repos, artist_id, releases, limit=20):
             spotify_url=card.get("url"),
             metadata=metadata,
         )
+    if getattr(repos, "artist_releases", None):
+        repos.artist_releases.upsert_many(artist_id, cards)
 
 
 def _artist_release_page_from_spotify(repos, artist_id, access_token, release_type="albums", limit=30, offset=0):
@@ -431,23 +434,44 @@ def _artist_release_preview_from_spotify(repos, artist_id, access_token, per_typ
     }
 
 
-def _artist_release_page_from_db(repos, artist_name, release_type="albums", limit=30, offset=0):
-    rows = repos.music_entities.releases_for_artist(artist_name, release_type=release_type, limit=limit + 1, offset=offset)
-    cards = [card for card in (_entity_card(row) for row in rows) if _is_displayable_card(card)]
+def _artist_release_row_card(row):
+    return {
+        "id": row.get("album_id"),
+        "entityId": row.get("album_id"),
+        "entityType": "album",
+        "name": row.get("name"),
+        "title": row.get("name"),
+        "image": row.get("image"),
+        "cover_image": row.get("image"),
+        "artist": row.get("artist"),
+        "artists": [part.strip() for part in (row.get("artist") or "").split(",") if part.strip()],
+        "url": row.get("spotify_url"),
+        "release_date": row.get("release_date"),
+        "total_tracks": row.get("total_tracks"),
+        "album_group": row.get("release_group"),
+    }
+
+
+def _artist_release_page_from_db(repos, artist_id, release_type="albums", limit=30, offset=0):
+    if not getattr(repos, "artist_releases", None):
+        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0, "source": "read_model"}
+    rows = repos.artist_releases.list_for_artist(artist_id, release_type=release_type, limit=limit + 1, offset=offset)
+    cards = [card for card in (_artist_release_row_card(row) for row in rows) if _is_displayable_card(card)]
     page_cards = cards[:limit]
     has_more = len(cards) > limit
+    total = repos.artist_releases.count_for_artist(artist_id, release_type=release_type)
     return {
         "releases": page_cards,
         "nextOffset": offset + limit if has_more else None,
         "hasMore": has_more,
-        "total": offset + len(cards) if has_more else offset + len(page_cards),
+        "total": total,
         "source": "read_model",
     }
 
 
 def _artist_release_preview(repos, artist_id, artist_name, access_token, per_type=8):
-    albums_page = _artist_release_page_from_db(repos, artist_name, "albums", limit=per_type, offset=0)
-    singles_page = _artist_release_page_from_db(repos, artist_name, "singles", limit=per_type, offset=0)
+    albums_page = _artist_release_page_from_db(repos, artist_id, "albums", limit=per_type, offset=0)
+    singles_page = _artist_release_page_from_db(repos, artist_id, "singles", limit=per_type, offset=0)
     if albums_page["releases"] or singles_page["releases"]:
         _enqueue_artist_release_refresh(artist_id)
         return {
@@ -464,6 +488,9 @@ def _artist_release_preview(repos, artist_id, artist_name, access_token, per_typ
 
 
 def _enqueue_artist_release_refresh(artist_id):
+    repos = _repos()
+    if getattr(repos, "artist_releases", None) and not repos.artist_releases.should_refresh(artist_id):
+        return None
     queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
     if not queue:
         return None
@@ -1035,9 +1062,7 @@ def mobile_artist_releases(artist_id):
     try:
         email = get_jwt_identity()
         access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
-        artist_row = repos.music_entities.find("artist", artist_id)
-        artist_name = (artist_row or {}).get("name")
-        payload = _artist_release_page_from_db(repos, artist_name, release_type=release_type, limit=limit, offset=offset)
+        payload = _artist_release_page_from_db(repos, artist_id, release_type=release_type, limit=limit, offset=offset)
         if payload["releases"]:
             _enqueue_artist_release_refresh(artist_id)
         else:
@@ -1156,6 +1181,38 @@ def mobile_backfill_entities():
     except Exception:
         current_app.logger.exception("Error backfilling music entities")
         return internal_error("Error al completar metadata.")
+
+
+@bp.route("/mobile/admin/refresh-artist-releases", methods=["POST"])
+@rate_limit(10)
+def mobile_refresh_artist_releases():
+    if not _backfill_authorized():
+        return jsonify({"message": "No autorizado."}), 403
+
+    body = request.get_json(silent=True) or {}
+    artist_id = str(body.get("artistId") or body.get("artist_id") or "").strip()
+    force = bool(body.get("force"))
+    if not artist_id:
+        return json_error("artistId es requerido.", 400, code="missing_artist_id")
+
+    queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
+    if queue:
+        try:
+            job = queue.enqueue(
+                "src.jobs.artist_releases.refresh_artist_releases",
+                artist_id,
+                kwargs={"force": force},
+                job_id=f"artist-releases:{artist_id}",
+                result_ttl=300,
+                failure_ttl=900,
+            )
+            return jsonify({"queued": True, "jobId": job.id, "artistId": artist_id}), 202
+        except Exception:
+            current_app.logger.debug("Manual artist release enqueue failed for %s", artist_id, exc_info=True)
+
+    from ..jobs.artist_releases import refresh_artist_releases
+    result = refresh_artist_releases(artist_id, force=force)
+    return jsonify({"queued": False, **result}), 200
 
 
 @bp.route("/mobile/admin/prewarm", methods=["POST"])

@@ -22,6 +22,7 @@ from .security import encrypt_token
 from werkzeug.utils import secure_filename
 from flask_cors import CORS
 import spotipy
+from spotipy.oauth2 import SpotifyClientCredentials
 import requests
 import os
 import logging
@@ -625,187 +626,161 @@ def get_current_user():
         return internal_error("Error al obtener el usuario.")
 
 
-@app.route('/search_song', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def search_song():
-    query = request.args.get('q', '').strip()
-    limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-    if not query:
-        return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
+def normalize_search_query(query):
+    return " ".join((query or "").strip().lower().split())
 
-    cache_key = f"search:song:{query}:{limit}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"tracks": cached}), 200
 
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
+def spotify_search_token(user_email):
+    token = get_valid_spotify_token(user_email, users_repository)
+    if token:
+        return token
+    client_id = os.getenv("SPOTIFY_CLIENT_ID")
+    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return None
+    try:
+        manager = SpotifyClientCredentials(client_id=client_id, client_secret=client_secret)
+        return manager.get_access_token(as_dict=False)
+    except Exception:
+        logger.exception("Could not get Spotify app token for search")
+        return None
+
+
+def entity_search_card(row):
+    metadata = row.get("metadata") or {}
+    entity_type = row.get("entity_type")
+    artists = [part.strip() for part in (row.get("artist") or "").split(",") if part.strip()]
+    return {
+        "id": row.get("spotify_id"),
+        "entityId": row.get("spotify_id"),
+        "entityType": entity_type,
+        "name": row.get("name"),
+        "title": row.get("name"),
+        "artist": row.get("artist"),
+        "artists": artists,
+        "album": row.get("album"),
+        "url": row.get("spotify_url"),
+        "image": row.get("image"),
+        "cover_image": row.get("image"),
+        "release_date": metadata.get("release_date"),
+        "total_tracks": metadata.get("total_tracks"),
+        "genres": metadata.get("genres", []),
+        "popularity": metadata.get("popularity", 0),
+        "followers": metadata.get("followers", 0),
+    }
+
+
+def spotify_search_results(search_type, query, limit, access_token):
     if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para buscar canciones."}), 401
+        return []
+    spotify_type = {"song": "track", "album": "album", "artist": "artist"}[search_type]
+    sp = spotipy.Spotify(auth=access_token, requests_timeout=8)
+    results = sp.search(q=query, type=spotify_type, limit=limit)
+    items = results.get(f"{spotify_type}s", {}).get("items", [])
+    cards = []
+    for item in items:
+        if search_type == "song":
+            album = item.get("album") or {}
+            artists = item.get("artists") or []
+            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+            cards.append({
+                "id": item.get("id"),
+                "entityId": item.get("id"),
+                "entityType": "song",
+                "name": item.get("name"),
+                "title": item.get("name"),
+                "artists": artist_names,
+                "artist": ", ".join(artist_names),
+                "album": album.get("name"),
+                "cover_image": (album.get("images") or [{}])[0].get("url"),
+                "image": (album.get("images") or [{}])[0].get("url"),
+                "url": (item.get("external_urls") or {}).get("spotify"),
+                "preview_url": item.get("preview_url"),
+            })
+        elif search_type == "album":
+            artists = item.get("artists") or []
+            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
+            cards.append({
+                "id": item.get("id"),
+                "entityId": item.get("id"),
+                "entityType": "album",
+                "name": item.get("name"),
+                "title": item.get("name"),
+                "artist": ", ".join(artist_names),
+                "artists": artist_names,
+                "release_date": item.get("release_date"),
+                "total_tracks": item.get("total_tracks"),
+                "cover_image": (item.get("images") or [{}])[0].get("url"),
+                "image": (item.get("images") or [{}])[0].get("url"),
+                "url": (item.get("external_urls") or {}).get("spotify"),
+            })
+        else:
+            cards.append({
+                "id": item.get("id"),
+                "entityId": item.get("id"),
+                "entityType": "artist",
+                "name": item.get("name"),
+                "genres": item.get("genres") or [],
+                "popularity": item.get("popularity", 0),
+                "followers": (item.get("followers") or {}).get("total", 0),
+                "image": (item.get("images") or [{}])[0].get("url"),
+                "url": (item.get("external_urls") or {}).get("spotify"),
+            })
+    return [card for card in cards if card.get("id") and card.get("name")]
 
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        results = sp.search(q=query, type='track', limit=limit)
-        tracks = []
-        for item in results['tracks']['items']:
-            track_info = {
-                "id": item['id'],
-                "name": item['name'],
-                "artists": [artist['name'] for artist in item['artists']],
-                "album": item['album']['name'],
-                "url": item['external_urls']['spotify'],
-                "preview_url": item.get('preview_url'),
-                "cover_image": item['album']['images'][0]['url'] if item['album']['images'] else None
-            }
-            tracks.append(track_info)
 
-        app.extensions["cache"].set(cache_key, tracks, ttl=300)
-        return jsonify({"tracks": tracks}), 200
+def upsert_search_cards(search_type, cards):
+    entity_type = search_type
+    for card in cards:
+        metadata = {
+            "release_date": card.get("release_date"),
+            "total_tracks": card.get("total_tracks"),
+            "genres": card.get("genres") or [],
+            "popularity": card.get("popularity", 0),
+            "followers": card.get("followers", 0),
+            "preview_url": card.get("preview_url"),
+        }
+        repositories.music_entities.upsert(
+            entity_type,
+            card.get("id"),
+            card.get("name"),
+            image=card.get("image") or card.get("cover_image"),
+            artist=card.get("artist"),
+            album=card.get("album"),
+            spotify_url=card.get("url"),
+            metadata={k: v for k, v in metadata.items() if v not in (None, [], "")},
+        )
 
-    except Exception as e:
-        logger.exception("Error al buscar canción")
-        return internal_error("Error al buscar la canción.")
+
+def search_profiles_payload(query, limit, offset, current_user):
+    current_following = set(str(user_id) for user_id in (current_user or {}).get("following", []))
+    blocked_user_ids = users_repository.blocked_user_ids(current_user["_id"]) if current_user else set()
+    users = users_repository.search_profiles(query, limit, offset)
+    profiles = []
+    for user in users:
+        profile = serialize_public_profile(user)
+        profile_id = str(profile.get("id") or "")
+        if profile_id in blocked_user_ids:
+            continue
+        profile["isFollowing"] = profile_id in current_following
+        profile["counts"] = {
+            "followers": len(user.get("followers", []) or []),
+            "following": len(user.get("following", []) or []),
+        }
+        profiles.append(profile)
+    return profiles
 
 
-@app.route('/search_album', methods=['GET'])
+@app.route('/search', methods=['GET'])
 @jwt_required()
 @rate_limit(120)
-def search_album():
-    try:
-        query = request.args.get('q', '').strip()
-        limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-
-        if not query:
-            return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
-
-        cache_key = f"search:album:{query}:{limit}"
-        cached = app.extensions["cache"].get(cache_key)
-        if cached is not None:
-            return jsonify({"albums": cached}), 200
-
-        current_user = get_jwt_identity()
-        access_token = get_valid_spotify_token(current_user, users_repository)
-        if not access_token:
-            return jsonify({"message": "Por favor, inicia sesión en Spotify para buscar álbumes."}), 401
-
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        results = sp.search(q=query, type='album', limit=limit)
-        albums = []
-        for item in results['albums']['items']:
-            album_info = {
-                "id": item['id'],
-                "name": item['name'],
-                "artist": [artist['name'] for artist in item['artists']],
-                "release_date": item['release_date'],
-                "total_tracks": item['total_tracks'],
-                "url": item['external_urls']['spotify'],
-                "cover_image": item['images'][0]['url'] if item['images'] else None
-            }
-            albums.append(album_info)
-
-        app.extensions["cache"].set(cache_key, albums, ttl=300)
-        return jsonify({"albums": albums}), 200
-
-    except ValidationError as e:
-        raise e
-    except Exception as e:
-        app.logger.exception("Error al buscar álbum")
-        return internal_error("Error al buscar el álbum.")
-
-    
-@app.route('/search_artist', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def search_artist():
-    query = request.args.get('q', '').strip()
-    limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-    if not query:
-        return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
-
-    cache_key = f"search:artist:{query}:{limit}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"artists": cached}), 200
-
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
-    if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para buscar artistas."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        results = sp.search(q=query, type='artist', limit=limit)
-        artists = []
-        for item in results['artists']['items']:
-            artist_info = {
-                "id": item['id'],
-                "name": item['name'],
-                "genres": item['genres'],
-                "popularity": item['popularity'],
-                "followers": item['followers']['total'],
-                "url": item['external_urls']['spotify'],
-                "image": item['images'][0]['url'] if item['images'] else None
-            }
-            artists.append(artist_info)
-
-        app.extensions["cache"].set(cache_key, artists, ttl=300)
-        return jsonify({"artists": artists}), 200
-
-    except Exception as e:
-        logger.exception("Error al buscar artista")
-        return internal_error("Error al buscar el artista.")
-    
-
-@app.route('/search_playlist', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def search_playlist():
-    query = request.args.get('q', '').strip()
-    limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-    if not query:
-        return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
-
-    cache_key = f"search:playlist:{query}:{limit}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"playlists": cached}), 200
-
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
-    if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para buscar playlists."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        results = sp.search(q=query, type='playlist', limit=limit)
-        playlists = []
-        for item in results['playlists']['items']:
-            playlist_info = {
-                "id": item['id'],
-                "name": item['name'],
-                "owner": item['owner']['display_name'],
-                "url": item['external_urls']['spotify'],
-                "image": item['images'][0]['url'] if item['images'] else None,
-                "description": item.get('description', ''),
-            }
-            playlists.append(playlist_info)
-
-        app.extensions["cache"].set(cache_key, playlists, ttl=300)
-        return jsonify({"playlists": playlists}), 200
-
-    except Exception as e:
-        logger.exception("Error al buscar playlist")
-        return jsonify({"message": "Error al buscar las playlists."}), 500
-    
-
-@app.route('/search_profile', methods=['GET'])
-@jwt_required()
-@rate_limit(60)
-def search_profile():
-    query = request.args.get('q', '').strip()
+def unified_search():
+    search_type = request.args.get('type', '').strip().lower()
+    query = normalize_search_query(request.args.get('q', ''))
     limit = get_int_arg('limit', 10, minimum=1, maximum=25)
     offset = get_int_arg('offset', 0, minimum=0)
+    if search_type not in ('song', 'album', 'artist', 'profile'):
+        return json_error("Tipo de búsqueda inválido.", 400, code="invalid_search_type")
     if not query:
         return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
     if len(query) > 80:
@@ -813,27 +788,42 @@ def search_profile():
 
     try:
         current_user = get_current_session_user()
-        current_following = set(str(user_id) for user_id in (current_user or {}).get("following", []))
-        blocked_user_ids = users_repository.blocked_user_ids(current_user["_id"]) if current_user else set()
-        users = users_repository.search_profiles(query, limit, offset)
-        profiles = []
-        for user in users:
-            profile = serialize_public_profile(user)
-            profile_id = str(profile.get("id") or "")
-            if profile_id in blocked_user_ids:
-                continue
-            profile["isFollowing"] = profile_id in current_following
-            profile["counts"] = {
-                "followers": len(user.get("followers", []) or []),
-                "following": len(user.get("following", []) or []),
-            }
-            profiles.append(profile)
+        user_id = str(current_user.get("_id")) if current_user else "anonymous"
+        cache_scope = user_id if search_type == 'profile' else 'public'
+        cache_key = f"search:v2:{cache_scope}:{search_type}:{query}:{limit}:{offset}"
+        cached = app.extensions["cache"].get(cache_key)
+        if cached is not None:
+            return jsonify(cached), 200
 
-        return jsonify({"profiles": profiles}), 200
+        if search_type == 'profile':
+            results = search_profiles_payload(query, limit, offset, current_user)
+            payload = {"type": search_type, "results": results, "profiles": results, "source": "read_model"}
+            app.extensions["cache"].set(cache_key, payload, ttl=90)
+            return jsonify(payload), 200
 
-    except Exception as e:
-        logger.exception("Error al buscar perfiles")
-        return internal_error("Error al buscar perfiles.")
+        db_rows = repositories.music_entities.search(search_type, query, limit=limit, offset=offset)
+        db_results = [entity_search_card(row) for row in db_rows]
+        db_results = [item for item in db_results if item.get("id") and item.get("name")]
+        source = "read_model"
+        results = db_results[:limit]
+
+        if len(results) < limit:
+            access_token = spotify_search_token(get_jwt_identity())
+            spotify_results = spotify_search_results(search_type, query, limit, access_token)
+            seen = {item.get("id") for item in results}
+            merged = results + [item for item in spotify_results if item.get("id") not in seen]
+            results = merged[:limit]
+            if spotify_results:
+                upsert_search_cards(search_type, spotify_results)
+                source = "hybrid" if db_results else "spotify_live"
+
+        legacy_key = {"song": "tracks", "album": "albums", "artist": "artists"}[search_type]
+        payload = {"type": search_type, "results": results, legacy_key: results, "source": source}
+        app.extensions["cache"].set(cache_key, payload, ttl=300)
+        return jsonify(payload), 200
+    except Exception:
+        logger.exception("Error al buscar")
+        return internal_error("Error al buscar.")
 
 
 @app.route('/social/suggestions', methods=['GET'])

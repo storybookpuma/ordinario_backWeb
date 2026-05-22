@@ -54,3 +54,20 @@ class SupabaseMusicEntitiesRepository:
             offset=offset,
             raw_filters={"metadata->>album_group": album_group_filter},
         )
+
+    def search(self, entity_type, query, limit=10, offset=0):
+        if not query:
+            return []
+        rows_by_id = {}
+        for filters in ({"name_ilike": f"%{query}%"}, {"artist_ilike": f"%{query}%"}):
+            rows = self.client.select(
+                self.table,
+                entity_type=entity_type,
+                order="updated_at.desc",
+                limit=limit,
+                offset=offset,
+                **filters,
+            )
+            for row in rows:
+                rows_by_id[row.get("spotify_id")] = row
+        return list(rows_by_id.values())[:limit]

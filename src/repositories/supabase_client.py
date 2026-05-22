@@ -108,6 +108,20 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.text
 
+    def count(self, table, **filters):
+        response = self.session.get(
+            f"{self.base_url}/{table}",
+            headers={**self.headers, "Prefer": "count=exact"},
+            params={**self._eq_filters(filters), "select": "*"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        content_range = response.headers.get("Content-Range", "")
+        try:
+            return int(content_range.rsplit("/", 1)[1])
+        except (IndexError, TypeError, ValueError):
+            return len(response.json())
+
     def upload_storage(self, bucket, path, file_bytes, content_type="application/octet-stream"):
         storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
         response = self.session.post(
