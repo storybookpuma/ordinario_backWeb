@@ -303,11 +303,12 @@ def basic_music_entity(entity_type, spotify_id):
 
 
 # Registrar blueprints
-from .blueprints import comments, favorites, mobile, ratings, reviews, social, spotify_data
+from .blueprints import comments, favorites, mobile, notifications, ratings, reviews, social, spotify_data
 
 app.register_blueprint(comments.bp)
 app.register_blueprint(favorites.bp)
 app.register_blueprint(mobile.bp)
+app.register_blueprint(notifications.bp)
 app.register_blueprint(ratings.bp)
 app.register_blueprint(reviews.bp)
 app.register_blueprint(social.bp)
@@ -811,14 +812,72 @@ def search_profile():
         return json_error("La búsqueda es demasiado larga.", 400, code="invalid_query")
 
     try:
+        current_user = get_current_session_user()
+        current_following = set(str(user_id) for user_id in (current_user or {}).get("following", []))
+        blocked_user_ids = users_repository.blocked_user_ids(current_user["_id"]) if current_user else set()
         users = users_repository.search_profiles(query, limit, offset)
-        profiles = [serialize_public_profile(user) for user in users]
+        profiles = []
+        for user in users:
+            profile = serialize_public_profile(user)
+            profile_id = str(profile.get("id") or "")
+            if profile_id in blocked_user_ids:
+                continue
+            profile["isFollowing"] = profile_id in current_following
+            profile["counts"] = {
+                "followers": len(user.get("followers", []) or []),
+                "following": len(user.get("following", []) or []),
+            }
+            profiles.append(profile)
 
         return jsonify({"profiles": profiles}), 200
 
     except Exception as e:
         logger.exception("Error al buscar perfiles")
         return internal_error("Error al buscar perfiles.")
+
+
+@app.route('/social/suggestions', methods=['GET'])
+@jwt_required()
+@rate_limit(60)
+def social_suggestions():
+    try:
+        limit = get_int_arg('limit', 10, minimum=1, maximum=25)
+        current_user = get_current_session_user()
+        if not current_user:
+            return jsonify({"message": "Usuario no encontrado."}), 404
+
+        current_user_id = str(current_user["_id"])
+        following_ids = set(str(user_id) for user_id in current_user.get("following", []) or [])
+        blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
+        excluded_ids = blocked_user_ids | following_ids | {current_user_id}
+        current_favorites = get_user_favorites(current_user)
+        current_favorite_keys = {favorite_key(item) for item in current_favorites if item.get("entityId")}
+
+        candidates = []
+        for user in users_repository.discover_profiles(limit=100):
+            candidate_id = str(user.get("_id") or user.get("id"))
+            if candidate_id in excluded_ids:
+                continue
+            favorites = get_user_favorites(user)
+            candidate_keys = {favorite_key(item) for item in favorites if item.get("entityId")}
+            shared_count = len(current_favorite_keys & candidate_keys)
+            score = shared_count * 10 + min(len(favorites), 20)
+            profile = serialize_public_profile(user)
+            profile["counts"] = {
+                "followers": len(user.get("followers", []) or []),
+                "following": len(user.get("following", []) or []),
+                "favorites": len(favorites),
+            }
+            profile["sharedFavoritesCount"] = shared_count
+            profile["reason"] = f"{shared_count} favoritos en común" if shared_count else "Nuevo perfil para descubrir"
+            candidates.append((score, profile))
+
+        suggestions = [profile for _, profile in sorted(candidates, key=lambda item: item[0], reverse=True)[:limit]]
+        return jsonify({"suggestions": suggestions}), 200
+
+    except Exception:
+        logger.exception("Error al obtener sugerencias sociales")
+        return internal_error("Error al obtener sugerencias sociales.")
 
 
 # ------------------------------ Endpoints de HomeScreen ----------------------------------
@@ -1387,6 +1446,11 @@ def get_profile_details():
         profile_data = serialize_public_profile(user, include_favorites=True)
         profile_data["favorites"] = get_user_favorites(user)
         profile_data["comments_enabled"] = True
+        profile_data["counts"] = {
+            "favorites": len(profile_data["favorites"]),
+            "followers": len(user.get("followers", []) or []),
+            "following": len(user.get("following", []) or []),
+        }
         app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
     except Exception as e:
@@ -1987,8 +2051,9 @@ def activity_feed():
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
-    current_user_id = str(current_user["_id"])
-    is_personalized = scope == 'personalized'
+        current_user_id = str(current_user["_id"])
+        blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
+        is_personalized = scope == 'personalized'
 
     if is_personalized:
         following_ids = current_user.get('following', [])
@@ -2016,10 +2081,13 @@ def activity_feed():
         })
         has_more = len(rows) > limit
         rows = rows[:limit]
+        rows = [row for row in rows if str(row.get("user_id") or "") not in blocked_user_ids]
         activities = [{
             "type": row.get("type"),
             "entityType": row.get("entity_type"),
             "entityId": row.get("entity_id"),
+            "userId": row.get("user_id"),
+            "commentId": row.get("comment_id"),
             "username": row.get("username") or "Usuario",
             "userPhoto": row.get("user_photo"),
             "text": row.get("text"),

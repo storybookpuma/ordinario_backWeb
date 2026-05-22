@@ -38,7 +38,14 @@ class SupabaseCommentsRepository:
     def delete_by_id(self, comment_id):
         return self.client.delete(self.comments_table, id=str(comment_id))
 
-    def list_for_entity(self, entity_type, entity_id, skip, limit):
+    def _exclude_users_filter(self, excluded_user_ids):
+        ids = [str(user_id) for user_id in (excluded_user_ids or []) if user_id]
+        if not ids:
+            return None
+        return {"user_id": f"not.in.({','.join(ids)})"}
+
+    def list_for_entity(self, entity_type, entity_id, skip, limit, excluded_user_ids=None):
+        raw_filters = self._exclude_users_filter(excluded_user_ids)
         rows = self.client.select(
             self.comments_table,
             entity_type=entity_type,
@@ -47,30 +54,38 @@ class SupabaseCommentsRepository:
             offset=skip,
             order="created_at.desc",
             parent_id="is.null",
+            raw_filters=raw_filters,
         )
-        comments = self._to_app_comments(rows)
-        return sorted(
-            comments,
-            key=lambda item: (-item["likes"], -item["timestamp"].timestamp()),
-        )
+        return self._to_app_comments(rows)
 
-    def list_for_entity_cursor(self, entity_type, entity_id, cursor=None, limit=10):
+    def list_for_entity_cursor(self, entity_type, entity_id, cursor=None, limit=10, excluded_user_ids=None):
         filters = {
             "entity_type": entity_type,
             "entity_id": str(entity_id),
             "parent_id": "is.null",
         }
+        raw_filters = self._exclude_users_filter(excluded_user_ids)
         if cursor:
             filters["created_at_lt"] = cursor
         rows = self.client.select(
             self.comments_table,
             limit=limit,
             order="created_at.desc",
+            raw_filters=raw_filters,
             **filters,
         )
         return self._to_app_comments(rows)
 
-    def count_for_entity(self, entity_type, entity_id):
+    def count_for_entity(self, entity_type, entity_id, excluded_user_ids=None):
+        if excluded_user_ids:
+            return len(self.client.select(
+                self.comments_table,
+                entity_type=entity_type,
+                entity_id=str(entity_id),
+                parent_id="is.null",
+                columns="id",
+                raw_filters=self._exclude_users_filter(excluded_user_ids),
+            ))
         try:
             return int(self.client.rpc("entity_comment_count", {
                 "p_entity_type": entity_type,
@@ -85,13 +100,34 @@ class SupabaseCommentsRepository:
                 columns="id",
             ))
 
-    def list_replies(self, parent_id):
+    def list_replies(self, parent_id, cursor=None, limit=10, excluded_user_ids=None):
+        filters = {"parent_id": str(parent_id)}
+        if cursor:
+            filters["created_at_gt"] = cursor
         rows = self.client.select(
             self.comments_table,
-            parent_id=str(parent_id),
             order="created_at.asc",
+            limit=limit,
+            raw_filters=self._exclude_users_filter(excluded_user_ids),
+            **filters,
         )
         return self._to_app_comments(rows)
+
+    def report(self, comment_id, reporter_id, reason=None):
+        existing_report = self.client.select_one(
+            "content_reports",
+            reporter_id=str(reporter_id),
+            content_type="comment",
+            content_id=str(comment_id),
+        )
+        if existing_report:
+            return existing_report
+        return self.client.insert_one("content_reports", {
+            "reporter_id": str(reporter_id),
+            "content_type": "comment",
+            "content_id": str(comment_id),
+            "reason": reason,
+        })
 
     def reply_counts(self, comment_ids):
         ids = [str(cid) for cid in comment_ids if cid]

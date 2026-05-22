@@ -1,6 +1,7 @@
 class SupabaseUsersRepository:
     table = "app_users"
     follows_table = "follows"
+    blocks_table = "user_blocks"
 
     def __init__(self, client):
         self.client = client
@@ -88,6 +89,15 @@ class SupabaseUsersRepository:
         )
         return [self._to_basic_user(user) for user in rows]
 
+    def discover_profiles(self, limit=100):
+        rows = self.client.select(
+            self.table,
+            columns="id,email,username,profile_picture,plan,last_spotify_sync_at,last_taste_profile_computed_at,updated_at",
+            order="updated_at.desc",
+            limit=limit,
+        )
+        return [self._to_app_user(user) for user in rows]
+
     def _to_app_user(self, user):
         if not user:
             return None
@@ -153,6 +163,35 @@ class SupabaseUsersRepository:
             follower_id=str(follower_id),
             following_id=str(following_id),
         )
+
+    def block_user(self, blocker_id, blocked_id):
+        existing_block = self.client.select_one(
+            self.blocks_table,
+            blocker_id=str(blocker_id),
+            blocked_id=str(blocked_id),
+        )
+        if existing_block:
+            return existing_block
+        return self.client.insert_one(self.blocks_table, {
+            "blocker_id": str(blocker_id),
+            "blocked_id": str(blocked_id),
+        })
+
+    def unblock_user(self, blocker_id, blocked_id):
+        return self.client.delete(
+            self.blocks_table,
+            blocker_id=str(blocker_id),
+            blocked_id=str(blocked_id),
+        )
+
+    def blocked_user_ids(self, user_id, *, include_blocked_by=True):
+        ids = set()
+        blocked = self.client.select(self.blocks_table, blocker_id=str(user_id), columns="blocked_id")
+        ids.update(str(row["blocked_id"]) for row in blocked if row.get("blocked_id"))
+        if include_blocked_by:
+            blocked_by = self.client.select(self.blocks_table, blocked_id=str(user_id), columns="blocker_id")
+            ids.update(str(row["blocker_id"]) for row in blocked_by if row.get("blocker_id"))
+        return ids
 
     def _followers_for_user(self, user_id):
         rows = self.client.select(self.follows_table, following_id=str(user_id), columns="follower_id")

@@ -60,8 +60,43 @@ create table if not exists follows (
   check (follower_id <> following_id)
 );
 
+create table if not exists user_blocks (
+  blocker_id uuid not null references app_users(id) on delete cascade,
+  blocked_id uuid not null references app_users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id),
+  check (blocker_id <> blocked_id)
+);
+
+create table if not exists content_reports (
+  id uuid primary key default gen_random_uuid(),
+  reporter_id uuid not null references app_users(id) on delete cascade,
+  content_type text not null check (content_type in ('comment', 'profile')),
+  content_id text not null,
+  reason text,
+  status text not null default 'open' check (status in ('open', 'reviewed', 'dismissed', 'actioned')),
+  created_at timestamptz not null default now(),
+  unique (reporter_id, content_type, content_id)
+);
+
+create table if not exists notifications (
+  id uuid primary key default gen_random_uuid(),
+  recipient_id uuid not null references app_users(id) on delete cascade,
+  actor_id uuid references app_users(id) on delete set null,
+  type text not null check (type in ('follow', 'reply', 'comment_like')),
+  entity_type text,
+  entity_id text,
+  metadata jsonb not null default '{}'::jsonb,
+  read_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
 create index if not exists idx_comments_entity on comments(entity_type, entity_id, created_at desc);
 create index if not exists idx_comment_reactions_comment on comment_reactions(comment_id, reaction);
 create index if not exists idx_favorites_user on favorites(user_id, entity_type);
 create index if not exists idx_ratings_entity on ratings(entity_type, entity_id);
 create index if not exists idx_follows_following on follows(following_id);
+create index if not exists idx_user_blocks_blocked on user_blocks(blocked_id);
+create index if not exists idx_content_reports_status on content_reports(status, created_at desc);
+create index if not exists idx_notifications_recipient_created on notifications(recipient_id, created_at desc);
+create index if not exists idx_notifications_unread on notifications(recipient_id) where read_at is null;
