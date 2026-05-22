@@ -2068,6 +2068,13 @@ def user_badges():
 
         user_created = parse_timestamp(current_user.get("created_at"))
         account_age_days = (datetime.now(timezone.utc) - user_created).days if user_created else 0
+        latest_import = repositories.spotify_import_batches.latest_completed_for_user(user_id)
+        import_summary = (latest_import or {}).get("summary") or {}
+        imported_plays = int(import_summary.get("processedPlays") or 0)
+        imported_hours = float(import_summary.get("totalHours") or 0)
+        imported_years = import_summary.get("topYears") or []
+        active_import_years = int(import_summary.get("activeYears") or len(imported_years) or 0)
+        top_imported_year_hours = max([float(year.get("hours") or 0) for year in imported_years] or [0])
 
         badges = []
 
@@ -2085,6 +2092,22 @@ def user_badges():
         add_badge("social_butterfly", "Social Butterfly", "Following 10+ users", "users", "common", len(following) >= 10)
         add_badge("consistent", "Consistent", "Active in 3+ different months", "calendar", "uncommon", len(months_with_activity) >= 3)
         add_badge("veteran", "Veteran", "6+ months on SongBox", "star", "epic", account_age_days >= 180)
+        add_badge("deep_diver", "Deep Diver", "Rated 50+ albums", "folder-open", "rare", len(album_ratings) >= 50)
+        add_badge("track_archivist", "Track Archivist", "Rated 100+ songs", "list-ol", "rare", len(song_ratings) >= 100)
+        add_badge("taste_nomad", "Taste Nomad", "Discovered 75+ unique artists", "map-o", "rare", len(unique_artists) >= 75)
+        add_badge("circle_maker", "Circle Maker", "Following 25+ listeners", "group", "rare", len(following) >= 25)
+        add_badge("canon_builder", "Canon Builder", "Saved 100+ favorites", "bookmark", "epic", len(favorites) >= 100)
+        add_badge("midnight_curator", "Midnight Curator", "Rated 25+ tracks after midnight", "moon-o", "epic", len(night_ratings) >= 25)
+        add_badge("golden_ear", "Golden Ear", "Average rating above 8.7 across 30+ ratings", "diamond", "epic", avg_rating > 8.7 and len(rating_values) >= 30)
+        add_badge("hard_to_please", "Hard To Please", "Average rating below 4.0 across 30+ ratings", "bolt", "epic", avg_rating > 0 and avg_rating < 4.0 and len(rating_values) >= 30)
+        add_badge("seasoned_listener", "Seasoned Listener", "Active in 6+ different months", "calendar-check-o", "epic", len(months_with_activity) >= 6)
+        add_badge("founding_listener", "Founding Listener", "1+ year on SongBox", "flag", "epic", account_age_days >= 365)
+        add_badge("archive_keeper", "Archive Keeper", "Imported Spotify listening history", "archive", "epic", bool(latest_import))
+        add_badge("era_mapper", "Era Mapper", "Spotify archive spans 5+ strong listening years", "line-chart", "epic", active_import_years >= 5)
+        add_badge("the_archivist", "The Archivist", "Imported 5,000+ Spotify plays", "database", "legendary", imported_plays >= 5000)
+        add_badge("time_capsule", "Time Capsule", "Spotify archive contains 1,000+ listening hours", "clock-o", "legendary", imported_hours >= 1000)
+        add_badge("single_year_saga", "Single-Year Saga", "One archive year has 250+ listening hours", "trophy", "legendary", top_imported_year_hours >= 250)
+        add_badge("taste_oracle", "Taste Oracle", "200+ ratings, 100+ favorites, and 6 active months", "magic", "legendary", len(rating_values) >= 200 and len(favorites) >= 100 and len(months_with_activity) >= 6)
 
         app.extensions["cache"].set(cache_key, badges, ttl=300)
         return jsonify({"badges": badges}), 200

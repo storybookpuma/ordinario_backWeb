@@ -3,6 +3,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from copy import deepcopy
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import hashlib
 import os
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -13,7 +14,7 @@ from ..utils.jobs import create_queue
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v6"
+MOBILE_CACHE_VERSION = "v7"
 
 
 def _repos():
@@ -572,6 +573,237 @@ def _resolve_rows_for_home(repos, entity_type, rows, access_token=None, max_reso
     return resolved
 
 
+def _home_seed(user_id):
+    bucket = int(datetime.now(timezone.utc).timestamp() // (6 * 60 * 60))
+    digest = hashlib.sha256(f"{user_id}:{bucket}".encode("utf-8")).hexdigest()
+    return int(digest[:12], 16)
+
+
+def _card_key(card):
+    if not card:
+        return None
+    entity_type = card.get("entityType") or card.get("entity_type") or "unknown"
+    entity_id = card.get("entityId") or card.get("id") or card.get("spotifyId")
+    if entity_id:
+        return f"{entity_type}:{entity_id}"
+    name = (card.get("name") or card.get("title") or "").strip().lower()
+    artist = (card.get("artist") or "").strip().lower()
+    return f"{entity_type}:{name}:{artist}" if name else None
+
+
+def _dedupe_cards(cards):
+    deduped = []
+    seen = set()
+    for card in cards or []:
+        if not card or not _is_displayable_card(card):
+            continue
+        key = _card_key(card)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append(card)
+    return deduped
+
+
+def _rotate_cards(cards, seed):
+    cards = _dedupe_cards(cards)
+    if len(cards) <= 1:
+        return cards
+    offset = seed % len(cards)
+    return cards[offset:] + cards[:offset]
+
+
+def _interleave_pools(pools, limit, seed=0):
+    rotated = [_rotate_cards(pool, seed + index) for index, pool in enumerate(pools or [])]
+    result = []
+    seen = set()
+    index = 0
+    while len(result) < limit and any(index < len(pool) for pool in rotated):
+        for pool in rotated:
+            if index >= len(pool):
+                continue
+            card = pool[index]
+            key = _card_key(card)
+            if key and key not in seen:
+                seen.add(key)
+                result.append(card)
+                if len(result) >= limit:
+                    break
+        index += 1
+    return result
+
+
+def _profile_item_card(item, fallback_type=None):
+    if not item:
+        return None
+    entity_type = item.get("entityType") or item.get("entity_type") or fallback_type
+    entity_id = item.get("entityId") or item.get("id") or item.get("spotifyId") or item.get("spotify_id")
+    name = item.get("name") or item.get("title")
+    if not name:
+        return None
+    image = item.get("image") or item.get("cover_image")
+    return {
+        "id": entity_id,
+        "entityId": entity_id,
+        "spotifyId": item.get("spotifyId") or entity_id,
+        "entityType": entity_type,
+        "name": name,
+        "title": name,
+        "artist": item.get("artist"),
+        "artists": item.get("artists") or ([item.get("artist")] if item.get("artist") else []),
+        "album": item.get("album"),
+        "image": image,
+        "cover_image": image,
+        "url": item.get("url"),
+        "genres": item.get("genres") or [],
+        "popularity": item.get("popularity", 0),
+    }
+
+
+def _artist_name_card(item):
+    if not item or not item.get("name"):
+        return None
+    return {
+        "id": item.get("id") or item.get("spotifyId"),
+        "entityId": item.get("id") or item.get("spotifyId"),
+        "entityType": "artist",
+        "name": item.get("name"),
+        "title": item.get("name"),
+        "image": item.get("image"),
+        "cover_image": item.get("image"),
+        "genres": item.get("genres") or [],
+        "popularity": item.get("popularity", 0),
+        "score": item.get("score"),
+    }
+
+
+def _signal_card(signal, entity_row=None):
+    entity_type = signal.get("entity_type") or signal.get("entityType")
+    entity_id = signal.get("entity_id") or signal.get("entityId") or signal.get("spotify_id") or signal.get("spotifyId")
+    if entity_row:
+        card = _entity_card(entity_row)
+        if card:
+            return card
+    metadata = signal.get("metadata") or {}
+    name = metadata.get("name") or signal.get("name") or entity_id
+    image = metadata.get("image") or metadata.get("cover_image")
+    return {
+        "id": entity_id,
+        "entityId": entity_id,
+        "spotifyId": signal.get("spotify_id") or entity_id,
+        "entityType": entity_type,
+        "name": name,
+        "title": name,
+        "artist": metadata.get("artist") or signal.get("artist"),
+        "artists": [part.strip() for part in (metadata.get("artist") or signal.get("artist") or "").split(",") if part.strip()],
+        "album": metadata.get("album"),
+        "image": image,
+        "cover_image": image,
+        "url": metadata.get("url"),
+    }
+
+
+def _cards_from_signals(repos, signals):
+    ids_by_type = {"song": [], "album": [], "artist": []}
+    for signal in signals or []:
+        entity_type = signal.get("entity_type") or signal.get("entityType")
+        entity_id = signal.get("entity_id") or signal.get("entityId") or signal.get("spotify_id") or signal.get("spotifyId")
+        if entity_type in ids_by_type and entity_id and len(ids_by_type[entity_type]) < 80:
+            ids_by_type[entity_type].append(str(entity_id))
+
+    rows_by_key = {}
+    for entity_type, ids in ids_by_type.items():
+        unique_ids = list(dict.fromkeys(ids))[:80]
+        if not unique_ids:
+            continue
+        try:
+            for row in repos.music_entities.find_many(entity_type, unique_ids):
+                rows_by_key[f"{entity_type}:{row.get('spotify_id')}"] = row
+        except Exception:
+            current_app.logger.debug("Home signal entity enrichment failed for %s", entity_type, exc_info=True)
+
+    cards = []
+    for signal in signals or []:
+        entity_type = signal.get("entity_type") or signal.get("entityType")
+        entity_id = signal.get("entity_id") or signal.get("entityId") or signal.get("spotify_id") or signal.get("spotifyId")
+        row = rows_by_key.get(f"{entity_type}:{entity_id}")
+        cards.append({**_signal_card(signal, row), "source": signal.get("source"), "signalType": signal.get("signal_type") or signal.get("signalType")})
+    return _dedupe_cards(cards)
+
+
+def _build_personal_home_overlay(repos, user, seed):
+    user_id = str(user["_id"])
+    overlay = {"albums": [], "artists": [], "recentlyListened": [], "moreAlbums": [], "moreArtists": []}
+    try:
+        profile = repos.taste_profiles.get_for_user(user_id) or {}
+    except Exception:
+        current_app.logger.debug("Home taste profile overlay failed", exc_info=True)
+        profile = {}
+
+    try:
+        signals = repos.music_signals.list_for_user(user_id, limit=350)
+    except Exception:
+        current_app.logger.debug("Home music signal overlay failed", exc_info=True)
+        signals = []
+
+    signal_cards = _cards_from_signals(repos, signals)
+    songbox_cards = [card for card in signal_cards if card.get("source") == "songbox"]
+    spotify_api_cards = [card for card in signal_cards if card.get("source") == "spotify_api"]
+    import_cards = [card for card in signal_cards if card.get("source") == "spotify_import"]
+
+    core_cards = [_profile_item_card(item) for item in (profile.get("core_taste_items") or [])]
+    obsession_cards = [_profile_item_card(item, "song") for item in (profile.get("obsession_tracks") or [])]
+    unrated_cards = [_profile_item_card(item, "song") for item in ((profile.get("skip_listen_contrast") or {}).get("unratedObsessions") or [])]
+    current_artist_cards = [_artist_name_card(item) for item in (profile.get("current_top_artists") or [])]
+    historical_artist_cards = [_artist_name_card(item) for item in (profile.get("historical_top_artists") or [])]
+
+    album_cards = [card for card in signal_cards + core_cards if card and card.get("entityType") == "album"]
+    artist_cards = [card for card in signal_cards + current_artist_cards + historical_artist_cards if card and card.get("entityType") == "artist"]
+    recent_song_cards = [card for card in songbox_cards + spotify_api_cards + import_cards + obsession_cards + unrated_cards if card and card.get("entityType") == "song"]
+
+    overlay["albums"] = _interleave_pools([album_cards, [card for card in core_cards if card and card.get("entityType") == "album"]], 12, seed)
+    overlay["artists"] = _interleave_pools([current_artist_cards, artist_cards, historical_artist_cards], 20, seed + 3)
+    overlay["recentlyListened"] = _interleave_pools([recent_song_cards, unrated_cards, obsession_cards], 14, seed + 7)
+    overlay["moreAlbums"] = _rotate_cards(album_cards, seed + 11)[:20]
+    overlay["moreArtists"] = _interleave_pools([historical_artist_cards, current_artist_cards, artist_cards], 20, seed + 13)
+    return overlay
+
+
+def _blend_fresh_home_payload(spotify_payload, db_payload, personal_overlay, seed):
+    payload = dict(spotify_payload)
+    fresh_albums = _dedupe_cards(payload.get("albums") or [])
+    fresh_more = _dedupe_cards(payload.get("moreAlbums") or [])
+    payload["albums"] = _dedupe_cards(
+        fresh_albums[:8]
+        + _interleave_pools([fresh_albums[8:], personal_overlay.get("albums"), db_payload.get("albums")], 12, seed)
+    )[:20]
+    payload["moreAlbums"] = _interleave_pools(
+        [personal_overlay.get("moreAlbums"), db_payload.get("moreAlbums"), fresh_more],
+        20,
+        seed + 17,
+    )
+    payload["artists"] = _interleave_pools(
+        [personal_overlay.get("artists"), payload.get("artists"), db_payload.get("artists")],
+        20,
+        seed + 19,
+    )
+    payload["moreArtists"] = _interleave_pools(
+        [personal_overlay.get("moreArtists"), db_payload.get("moreArtists"), payload.get("moreArtists")],
+        20,
+        seed + 23,
+    )
+    payload["recentlyListened"] = _interleave_pools(
+        [personal_overlay.get("recentlyListened"), payload.get("recentlyListened"), db_payload.get("recentlyListened")],
+        12,
+        seed + 29,
+    )
+    payload["topRated"] = db_payload.get("topRated", [])
+    payload["activity"] = db_payload.get("activity", [])
+    payload["source"] = "spotify_live_personalized"
+    payload["mixSeed"] = seed
+    return payload
+
+
 def _entity_detail(row, entity_type, entity_id):
     metadata = (row or {}).get("metadata") or {}
     artist_names = [part.strip() for part in ((row or {}).get("artist") or "").split(",") if part.strip()]
@@ -618,7 +850,7 @@ def _entity_detail(row, entity_type, entity_id):
     }
 
 
-def _try_spotify_home(access_token):
+def _try_spotify_home(access_token, seed=0):
     """Attempt to build home feed from Spotify API with short timeout.
     Returns (payload, bool_spotify_success) or (None, False) on failure."""
     if not access_token:
@@ -641,7 +873,8 @@ def _try_spotify_home(access_token):
         releases = []
         # New releases
         try:
-            releases = sp.new_releases(limit=50, offset=0, country='US')['albums']['items']
+            release_offset = seed % 20
+            releases = sp.new_releases(limit=50, offset=release_offset, country='US')['albums']['items']
             albums = [{
                 "id": album['id'],
                 "name": album['name'],
@@ -731,11 +964,13 @@ def _build_top_rated(repos):
     return results
 
 
-def _build_db_home(repos, user):
+def _build_db_home(repos, user, seed=None, personal_overlay=None):
     """Build home feed exclusively from database (read model fallback)."""
-    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=40))
-    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=40))
-    songs = _resolve_rows_for_home(repos, "song", repos.music_entities.recent_by_type("song", limit=20))
+    seed = _home_seed(user["_id"]) if seed is None else seed
+    personal_overlay = personal_overlay or _build_personal_home_overlay(repos, user, seed)
+    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=80))
+    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=80))
+    songs = _resolve_rows_for_home(repos, "song", repos.music_entities.recent_by_type("song", limit=50))
     top_rated = _build_top_rated(repos)
 
     following_ids = user.get("following", [])
@@ -762,16 +997,21 @@ def _build_db_home(repos, user):
     except Exception:
         current_app.logger.warning("Activity feed RPC failed in mobile_home fallback")
 
+    mixed_albums = _interleave_pools([personal_overlay.get("albums"), albums], 40, seed)
+    mixed_artists = _interleave_pools([personal_overlay.get("artists"), artists], 40, seed + 5)
+    mixed_songs = _interleave_pools([personal_overlay.get("recentlyListened"), songs], 12, seed + 9)
+
     return {
-        "albums": albums[:20],
-        "artists": artists[:20],
-        "recentlyListened": songs[:10],
-        "moreAlbums": albums[20:40],
-        "moreArtists": artists[20:40],
+        "albums": mixed_albums[:20],
+        "artists": mixed_artists[:20],
+        "recentlyListened": mixed_songs[:12],
+        "moreAlbums": _interleave_pools([personal_overlay.get("moreAlbums"), mixed_albums[20:], albums[20:]], 20, seed + 13),
+        "moreArtists": _interleave_pools([personal_overlay.get("moreArtists"), mixed_artists[20:], artists[20:]], 20, seed + 17),
         "topRated": top_rated,
         "activity": activity,
-        "source": "read_model",
+        "source": "read_model_personalized",
         "degraded": True,
+        "mixSeed": seed,
     }
 
 
@@ -937,28 +1177,19 @@ def mobile_home():
 
     email = get_jwt_identity()
     try:
+        seed = _home_seed(user["_id"])
+        personal_overlay = _build_personal_home_overlay(repos, user, seed)
         access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
         # Attempt hybrid: Spotify live for fresh data, DB fallback for resilience
-        spotify_payload, spotify_ok = _try_spotify_home(access_token)
+        spotify_payload, spotify_ok = _try_spotify_home(access_token, seed=seed)
 
         if spotify_ok and spotify_payload:
             # Always enrich with DB data for sections Spotify can't provide
-            db_payload = _build_db_home(repos, user)
-            spotify_payload["topRated"] = db_payload["topRated"]
-            spotify_payload["activity"] = db_payload["activity"]
-            # If any Spotify section is empty, fill from DB
-            if not spotify_payload.get("albums"):
-                spotify_payload["albums"] = db_payload["albums"]
-                spotify_payload["moreAlbums"] = db_payload["moreAlbums"]
-            if not spotify_payload.get("artists"):
-                spotify_payload["artists"] = db_payload["artists"]
-                spotify_payload["moreArtists"] = db_payload["moreArtists"]
-            if not spotify_payload.get("recentlyListened"):
-                spotify_payload["recentlyListened"] = db_payload["recentlyListened"]
-            payload = spotify_payload
+            db_payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay)
+            payload = _blend_fresh_home_payload(spotify_payload, db_payload, personal_overlay, seed)
             ttl = 300  # 5 min for Spotify-enriched data
         else:
-            payload = _build_db_home(repos, user)
+            payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay)
             ttl = 180  # 3 min for DB-only fallback
 
         if cache:
