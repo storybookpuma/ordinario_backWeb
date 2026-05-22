@@ -1,5 +1,6 @@
 from functools import wraps
 from flask import jsonify, request, g
+from flask_jwt_extended import get_jwt_identity
 from marshmallow import ValidationError
 import time
 
@@ -63,7 +64,11 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            identifier = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+            try:
+                identity = get_jwt_identity()
+            except Exception:
+                identity = None
+            identifier = str(identity) if identity else request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
             key = (fn.__name__, identifier)
             now = time.time()
             bucket = [timestamp for timestamp in RATE_LIMIT_BUCKETS.get(key, []) if now - timestamp < window_seconds]

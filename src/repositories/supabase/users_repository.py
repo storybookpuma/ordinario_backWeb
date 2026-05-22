@@ -98,6 +98,44 @@ class SupabaseUsersRepository:
         )
         return [self._to_app_user(user) for user in rows]
 
+    def similarity_suggestions(self, user_id, limit=10, excluded_ids=None):
+        excluded_ids = set(str(item) for item in (excluded_ids or set()))
+        rows = self.client.select(
+            "user_similarity_edges",
+            user_id=str(user_id),
+            order="score.desc,computed_at.desc",
+            limit=max(limit * 3, limit),
+        )
+        suggestions = []
+        for row in rows:
+            neighbor_id = str(row.get("neighbor_id") or "")
+            if not neighbor_id or neighbor_id in excluded_ids:
+                continue
+            user = self.find_by_id(neighbor_id)
+            if not user:
+                continue
+            suggestions.append({"user": user, "edge": row})
+            if len(suggestions) >= limit:
+                break
+        return suggestions
+
+    def upsert_similarity_edges(self, user_id, edges):
+        payloads = []
+        for edge in edges:
+            neighbor_id = edge.get("neighbor_id")
+            if not neighbor_id or str(neighbor_id) == str(user_id):
+                continue
+            payloads.append({
+                "user_id": str(user_id),
+                "neighbor_id": str(neighbor_id),
+                "score": edge.get("score", 0),
+                "shared_favorites_count": edge.get("shared_favorites_count", 0),
+                "reason": edge.get("reason"),
+            })
+        if not payloads:
+            return []
+        return self.client.upsert_many("user_similarity_edges", payloads, on_conflict="user_id,neighbor_id", returning=False)
+
     def _to_app_user(self, user):
         if not user:
             return None

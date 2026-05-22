@@ -27,6 +27,13 @@ import requests
 import os
 import logging
 
+try:
+    import sentry_sdk
+    from sentry_sdk.integrations.flask import FlaskIntegration
+except ImportError:  # pragma: no cover - optional in local dev
+    sentry_sdk = None
+    FlaskIntegration = None
+
 app = Flask(__name__)
 
 app.config.from_object(Config)
@@ -35,6 +42,14 @@ app.secret_key = app.config["SECRET_KEY"]
 # Configurar logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+if os.getenv("SENTRY_DSN") and sentry_sdk and FlaskIntegration:
+    sentry_sdk.init(
+        dsn=os.getenv("SENTRY_DSN"),
+        integrations=[FlaskIntegration()],
+        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.05")),
+        environment=os.getenv("ENVIRONMENT", "production"),
+    )
 
 
 def get_spotify_redirect_uri():
@@ -164,11 +179,15 @@ else:
 @app.before_request
 def assign_request_id():
     g.request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    g.request_started_at = now_ms()
 
 
 @app.after_request
 def add_request_id_header(response):
     response.headers["X-Request-ID"] = getattr(g, "request_id", "")
+    duration = elapsed_ms(getattr(g, "request_started_at", now_ms()))
+    if request.path.startswith(("/mobile", "/search", "/notifications", "/social")):
+        log_perf("http_request", duration_ms=duration, method=request.method, path=request.path, status=response.status_code)
     return response
 
 
@@ -667,7 +686,25 @@ def entity_search_card(row):
         "genres": metadata.get("genres", []),
         "popularity": metadata.get("popularity", 0),
         "followers": metadata.get("followers", 0),
+        "ratingCount": metadata.get("rating_count", 0),
+        "favoriteCount": metadata.get("favorite_count", 0),
     }
+
+
+def rank_search_results(results, query):
+    normalized = normalize_search_query(query)
+    def score(item):
+        name = normalize_search_query(item.get("name") or item.get("title") or "")
+        artist = normalize_search_query(item.get("artist") or "")
+        exact = 1000 if name == normalized else 0
+        prefix = 250 if name.startswith(normalized) else 0
+        contains = 80 if normalized in name else 0
+        artist_match = 40 if normalized and normalized in artist else 0
+        popularity = int(item.get("popularity") or 0)
+        ratings = int(item.get("ratingCount") or 0) * 3
+        favorites = int(item.get("favoriteCount") or 0) * 2
+        return exact + prefix + contains + artist_match + popularity + ratings + favorites
+    return sorted(results, key=score, reverse=True)
 
 
 def spotify_search_results(search_type, query, limit, access_token):
@@ -818,6 +855,7 @@ def unified_search():
                 source = "hybrid" if db_results else "spotify_live"
 
         legacy_key = {"song": "tracks", "album": "albums", "artist": "artists"}[search_type]
+        results = rank_search_results(results, query)
         payload = {"type": search_type, "results": results, legacy_key: results, "source": source}
         app.extensions["cache"].set(cache_key, payload, ttl=300)
         return jsonify(payload), 200
@@ -840,6 +878,24 @@ def social_suggestions():
         following_ids = set(str(user_id) for user_id in current_user.get("following", []) or [])
         blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
         excluded_ids = blocked_user_ids | following_ids | {current_user_id}
+        read_model_edges = users_repository.similarity_suggestions(current_user_id, limit=limit, excluded_ids=excluded_ids)
+        if read_model_edges:
+            suggestions = []
+            for item in read_model_edges:
+                user = item["user"]
+                edge = item["edge"]
+                favorites = get_user_favorites(user)
+                profile = serialize_public_profile(user)
+                profile["counts"] = {
+                    "followers": len(user.get("followers", []) or []),
+                    "following": len(user.get("following", []) or []),
+                    "favorites": len(favorites),
+                }
+                profile["sharedFavoritesCount"] = edge.get("shared_favorites_count", 0)
+                profile["reason"] = edge.get("reason") or "Gustos similares"
+                suggestions.append(profile)
+            return jsonify({"suggestions": suggestions, "source": "read_model"}), 200
+
         current_favorites = get_user_favorites(current_user)
         current_favorite_keys = {favorite_key(item) for item in current_favorites if item.get("entityId")}
 
@@ -863,7 +919,16 @@ def social_suggestions():
             candidates.append((score, profile))
 
         suggestions = [profile for _, profile in sorted(candidates, key=lambda item: item[0], reverse=True)[:limit]]
-        return jsonify({"suggestions": suggestions}), 200
+        users_repository.upsert_similarity_edges(current_user_id, [
+            {
+                "neighbor_id": profile.get("id"),
+                "score": score,
+                "shared_favorites_count": profile.get("sharedFavoritesCount", 0),
+                "reason": profile.get("reason"),
+            }
+            for score, profile in candidates[:50]
+        ])
+        return jsonify({"suggestions": suggestions, "source": "computed"}), 200
 
     except Exception:
         logger.exception("Error al obtener sugerencias sociales")
