@@ -14,7 +14,7 @@ from ..utils.jobs import create_queue
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v8"
+MOBILE_CACHE_VERSION = "v9"
 
 
 def _repos():
@@ -552,6 +552,15 @@ def _is_displayable_card(card):
     return bool(name and not _looks_like_raw_id(name))
 
 
+def _has_display_image(card):
+    image = (card or {}).get("image") or (card or {}).get("cover_image")
+    return isinstance(image, str) and image.startswith("http")
+
+
+def _visual_cards(cards):
+    return [card for card in _dedupe_cards(cards) if _has_display_image(card)]
+
+
 def _resolve_rows_for_home(repos, entity_type, rows, access_token=None, max_resolve=0):
     resolved = []
     remaining_resolves = max_resolve
@@ -756,11 +765,16 @@ def _build_personal_home_overlay(repos, user, seed):
     current_artist_cards = [_artist_name_card(item) for item in (profile.get("current_top_artists") or [])]
     historical_artist_cards = [_artist_name_card(item) for item in (profile.get("historical_top_artists") or [])]
 
-    album_cards = [card for card in signal_cards + core_cards if card and card.get("entityType") == "album" and card.get("image")]
-    artist_cards = [card for card in signal_cards + current_artist_cards + historical_artist_cards if card and card.get("entityType") == "artist" and card.get("image")]
-    recent_song_cards = [card for card in songbox_cards + spotify_api_cards + import_cards + obsession_cards + unrated_cards if card and card.get("entityType") == "song" and card.get("image")]
+    core_album_cards = _visual_cards([card for card in core_cards if card and card.get("entityType") == "album"])
+    album_cards = _visual_cards([card for card in signal_cards + core_cards if card and card.get("entityType") == "album"])
+    current_artist_cards = _visual_cards(current_artist_cards)
+    historical_artist_cards = _visual_cards(historical_artist_cards)
+    artist_cards = _visual_cards([card for card in signal_cards + current_artist_cards + historical_artist_cards if card and card.get("entityType") == "artist"])
+    unrated_cards = _visual_cards(unrated_cards)
+    obsession_cards = _visual_cards(obsession_cards)
+    recent_song_cards = _visual_cards([card for card in songbox_cards + spotify_api_cards + import_cards + obsession_cards + unrated_cards if card and card.get("entityType") == "song"])
 
-    overlay["albums"] = _interleave_pools([album_cards, [card for card in core_cards if card and card.get("entityType") == "album"]], 12, seed)
+    overlay["albums"] = _interleave_pools([album_cards, core_album_cards], 12, seed)
     overlay["artists"] = _interleave_pools([current_artist_cards, artist_cards, historical_artist_cards], 20, seed + 3)
     overlay["recentlyListened"] = _interleave_pools([recent_song_cards, unrated_cards, obsession_cards], 14, seed + 7)
     overlay["moreAlbums"] = _rotate_cards(album_cards, seed + 11)[:20]
@@ -770,32 +784,32 @@ def _build_personal_home_overlay(repos, user, seed):
 
 def _blend_fresh_home_payload(spotify_payload, db_payload, personal_overlay, seed):
     payload = dict(spotify_payload)
-    fresh_albums = _dedupe_cards(payload.get("albums") or [])
-    fresh_more = _dedupe_cards(payload.get("moreAlbums") or [])
-    payload["albums"] = _dedupe_cards(
+    fresh_albums = _visual_cards(payload.get("albums") or [])
+    fresh_more = _visual_cards(payload.get("moreAlbums") or [])
+    payload["albums"] = _visual_cards(
         fresh_albums[:8]
         + _interleave_pools([fresh_albums[8:], personal_overlay.get("albums"), db_payload.get("albums")], 12, seed)
     )[:20]
-    payload["moreAlbums"] = _interleave_pools(
+    payload["moreAlbums"] = _visual_cards(_interleave_pools(
         [personal_overlay.get("moreAlbums"), db_payload.get("moreAlbums"), fresh_more],
         20,
         seed + 17,
-    )
-    payload["artists"] = _interleave_pools(
+    ))
+    payload["artists"] = _visual_cards(_interleave_pools(
         [personal_overlay.get("artists"), payload.get("artists"), db_payload.get("artists")],
         20,
         seed + 19,
-    )
-    payload["moreArtists"] = _interleave_pools(
+    ))
+    payload["moreArtists"] = _visual_cards(_interleave_pools(
         [personal_overlay.get("moreArtists"), db_payload.get("moreArtists"), payload.get("moreArtists")],
         20,
         seed + 23,
-    )
-    payload["recentlyListened"] = _interleave_pools(
+    ))
+    payload["recentlyListened"] = _visual_cards(_interleave_pools(
         [personal_overlay.get("recentlyListened"), payload.get("recentlyListened"), db_payload.get("recentlyListened")],
         12,
         seed + 29,
-    )
+    ))
     payload["topRated"] = db_payload.get("topRated", [])
     payload["activity"] = db_payload.get("activity", [])
     payload["source"] = "spotify_live_personalized"
@@ -996,9 +1010,9 @@ def _build_db_home(repos, user, seed=None, personal_overlay=None, access_token=N
     except Exception:
         current_app.logger.warning("Activity feed RPC failed in mobile_home fallback")
 
-    albums_with_images = [card for card in albums if card.get("image")]
-    artists_with_images = [card for card in artists if card.get("image")]
-    songs_with_images = [card for card in songs if card.get("image")]
+    albums_with_images = _visual_cards(albums)
+    artists_with_images = _visual_cards(artists)
+    songs_with_images = _visual_cards(songs)
     mixed_albums = _interleave_pools([personal_overlay.get("albums"), albums_with_images], 40, seed)
     mixed_artists = _interleave_pools([personal_overlay.get("artists"), artists_with_images], 40, seed + 5)
     mixed_songs = _interleave_pools([personal_overlay.get("recentlyListened"), songs_with_images], 12, seed + 9)
