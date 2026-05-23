@@ -586,9 +586,7 @@ def _card_key(card):
     entity_id = card.get("entityId") or card.get("id") or card.get("spotifyId")
     if entity_id:
         return f"{entity_type}:{entity_id}"
-    name = (card.get("name") or card.get("title") or "").strip().lower()
-    artist = (card.get("artist") or "").strip().lower()
-    return f"{entity_type}:{name}:{artist}" if name else None
+    return None
 
 
 def _dedupe_cards(cards):
@@ -639,7 +637,7 @@ def _profile_item_card(item, fallback_type=None):
     entity_type = item.get("entityType") or item.get("entity_type") or fallback_type
     entity_id = item.get("entityId") or item.get("id") or item.get("spotifyId") or item.get("spotify_id")
     name = item.get("name") or item.get("title")
-    if not name:
+    if not name or not entity_id:
         return None
     image = item.get("image") or item.get("cover_image")
     return {
@@ -661,11 +659,12 @@ def _profile_item_card(item, fallback_type=None):
 
 
 def _artist_name_card(item):
-    if not item or not item.get("name"):
+    entity_id = (item or {}).get("id") or (item or {}).get("spotifyId")
+    if not item or not item.get("name") or not entity_id:
         return None
     return {
-        "id": item.get("id") or item.get("spotifyId"),
-        "entityId": item.get("id") or item.get("spotifyId"),
+        "id": entity_id,
+        "entityId": entity_id,
         "entityType": "artist",
         "name": item.get("name"),
         "title": item.get("name"),
@@ -757,9 +756,9 @@ def _build_personal_home_overlay(repos, user, seed):
     current_artist_cards = [_artist_name_card(item) for item in (profile.get("current_top_artists") or [])]
     historical_artist_cards = [_artist_name_card(item) for item in (profile.get("historical_top_artists") or [])]
 
-    album_cards = [card for card in signal_cards + core_cards if card and card.get("entityType") == "album"]
-    artist_cards = [card for card in signal_cards + current_artist_cards + historical_artist_cards if card and card.get("entityType") == "artist"]
-    recent_song_cards = [card for card in songbox_cards + spotify_api_cards + import_cards + obsession_cards + unrated_cards if card and card.get("entityType") == "song"]
+    album_cards = [card for card in signal_cards + core_cards if card and card.get("entityType") == "album" and card.get("image")]
+    artist_cards = [card for card in signal_cards + current_artist_cards + historical_artist_cards if card and card.get("entityType") == "artist" and card.get("image")]
+    recent_song_cards = [card for card in songbox_cards + spotify_api_cards + import_cards + obsession_cards + unrated_cards if card and card.get("entityType") == "song" and card.get("image")]
 
     overlay["albums"] = _interleave_pools([album_cards, [card for card in core_cards if card and card.get("entityType") == "album"]], 12, seed)
     overlay["artists"] = _interleave_pools([current_artist_cards, artist_cards, historical_artist_cards], 20, seed + 3)
