@@ -74,11 +74,12 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
             if cache and hasattr(cache, "increment"):
                 try:
                     count = cache.increment(cache_key, ttl=window_seconds)
+                except Exception:
+                    current_app.logger.warning("Distributed rate limit unavailable; falling back to local bucket", exc_info=True)
+                else:
                     if count > limit:
                         return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
                     return fn(*args, **kwargs)
-                except Exception:
-                    current_app.logger.warning("Distributed rate limit unavailable; falling back to local bucket", exc_info=True)
 
             key = (fn.__name__, identifier)
             now = time.time()

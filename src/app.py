@@ -2147,9 +2147,9 @@ def activity_feed():
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
-        current_user_id = str(current_user["_id"])
-        blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
-        is_personalized = scope == 'personalized'
+    current_user_id = str(current_user["_id"])
+    blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
+    is_personalized = scope == 'personalized'
 
     if is_personalized:
         following_ids = current_user.get('following', [])
