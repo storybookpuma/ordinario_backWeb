@@ -10,7 +10,7 @@ from spotipy.oauth2 import SpotifyClientCredentials
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
-from ..utils.jobs import create_queue
+from ..utils.jobs import create_queue, enqueue_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
@@ -497,12 +497,15 @@ def _enqueue_artist_release_refresh(artist_id):
         return None
     try:
         job_id = f"artist-releases:{artist_id}"
-        return queue.enqueue(
+        return enqueue_job(
+            queue,
             "src.jobs.artist_releases.refresh_artist_releases",
             artist_id,
             job_id=job_id,
+            ttl=300,
             result_ttl=300,
             failure_ttl=900,
+            retry_intervals=[60, 180],
         )
     except Exception:
         current_app.logger.debug("Artist release refresh enqueue failed for %s", artist_id, exc_info=True)
@@ -1445,13 +1448,16 @@ def mobile_refresh_artist_releases():
     queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
     if queue:
         try:
-            job = queue.enqueue(
+            job = enqueue_job(
+                queue,
                 "src.jobs.artist_releases.refresh_artist_releases",
                 artist_id,
                 kwargs={"force": force},
                 job_id=f"artist-releases:{artist_id}",
+                ttl=300,
                 result_ttl=300,
                 failure_ttl=900,
+                retry_intervals=[60, 180],
             )
             return jsonify({"queued": True, "jobId": job.id, "artistId": artist_id}), 202
         except Exception:

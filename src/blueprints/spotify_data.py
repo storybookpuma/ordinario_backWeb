@@ -7,7 +7,7 @@ import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
 from ..utils.api import get_int_arg, internal_error, rate_limit
-from ..utils.jobs import create_queue, fetch_job
+from ..utils.jobs import create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
 from ..services.taste_profile import recompute_taste_profile, safe_recompute_taste_profile
@@ -26,7 +26,7 @@ def _invalidate_premium_caches(user_id):
         return
     cache.delete(f"premium_dashboard:{user_id}")
     cache.delete(f"premium_taste_profile:{user_id}")
-    cache.delete_prefix("mobile:premium:")
+    cache.delete_prefix(f"mobile:premium:v9:{user_id}:")
     cache.delete_prefix(f"mobile:profile:v3:{user_id}")
 
 
@@ -201,13 +201,16 @@ def _enqueue_spotify_sync(user, user_email, force=False):
         if existing_job and existing_job.get_status(refresh=True) in {"queued", "started", "deferred", "scheduled"}:
             return existing_job
 
-    job = queue.enqueue(
+    job = enqueue_job(
+        queue,
         "src.jobs.spotify_sync.run_spotify_sync_job",
         user_email,
         force,
+        ttl=900,
         job_timeout=900,
         result_ttl=3600,
         failure_ttl=86400,
+        retry_intervals=[60, 180, 600],
         meta={"user_id": user_id, "user_email": user_email},
     )
     if cache:

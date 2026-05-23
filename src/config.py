@@ -19,6 +19,7 @@ class Config:
     JWT_SECRET_KEY = _required_env("JWT_SECRET_KEY")
     SECRET_KEY = _required_env("SECRET_KEY")
     MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH", 30 * 1024 * 1024))
+    PROFILE_IMAGE_MAX_BYTES = int(os.getenv("PROFILE_IMAGE_MAX_BYTES", 5 * 1024 * 1024))
     SPOTIFY_IMPORT_MAX_CONTENT_LENGTH = int(os.getenv("SPOTIFY_IMPORT_MAX_CONTENT_LENGTH", 30 * 1024 * 1024))
     UPLOAD_FOLDER = os.getenv("UPLOAD_FOLDER", "static/uploads/profile_pictures")
     CORS_ORIGINS = _csv_env("CORS_ORIGINS")

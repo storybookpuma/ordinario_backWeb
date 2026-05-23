@@ -62,7 +62,7 @@ def _invalidate_comments_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
-        cache.delete_prefix("mobile:entity")
+        cache.delete_prefix(f"mobile:entity_public:")
 
 
 def _blocked_user_ids(repos, user_id):
@@ -184,10 +184,11 @@ def delete_comment(entity_type, entity_id, comment_id):
 
 @bp.route("/comments", methods=["GET"])
 @jwt_required()
+@rate_limit(120)
 def get_comments(entity_type, entity_id):
     started = now_ms()
     try:
-        current_app.logger.info("Comment list request received")
+        current_app.logger.debug("Comment list request received")
         validate_entity_type(entity_type)
         repos = _get_repos()
         current_user_email = get_jwt_identity()
@@ -239,7 +240,7 @@ def get_comments(entity_type, entity_id):
         total_pages = (total_comments + limit - 1) // limit
         next_cursor = comments[-1]["timestamp"] if has_more and comments else None
 
-        current_app.logger.info("Comments fetched")
+        current_app.logger.debug("Comments fetched")
         payload = {
             "comments": comments,
             "pagination": {
@@ -267,6 +268,7 @@ def get_comments(entity_type, entity_id):
 
 @bp.route("/comments/<comment_id>/replies", methods=["GET"])
 @jwt_required()
+@rate_limit(120)
 def get_replies(entity_type, entity_id, comment_id):
     try:
         validate_entity_type(entity_type)

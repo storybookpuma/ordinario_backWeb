@@ -4,6 +4,7 @@ services:
     env: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn src.app:app --bind 0.0.0.0:$PORT
+    healthCheckPath: /readyz
     envVars:
       - key: DATABASE_PROVIDER
         value: supabase

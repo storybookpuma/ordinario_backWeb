@@ -1,5 +1,5 @@
 from functools import wraps
-from flask import jsonify, request, g
+from flask import current_app, jsonify, request, g
 from flask_jwt_extended import get_jwt_identity
 from marshmallow import ValidationError
 import time
@@ -69,6 +69,17 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
             except Exception:
                 identity = None
             identifier = str(identity) if identity else request.headers.get("X-Forwarded-For", request.remote_addr or "unknown").split(",")[0].strip()
+            cache_key = f"rate_limit:{fn.__name__}:{identifier}"
+            cache = current_app.extensions.get("cache") if current_app else None
+            if cache and hasattr(cache, "increment"):
+                try:
+                    count = cache.increment(cache_key, ttl=window_seconds)
+                    if count > limit:
+                        return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
+                    return fn(*args, **kwargs)
+                except Exception:
+                    current_app.logger.warning("Distributed rate limit unavailable; falling back to local bucket", exc_info=True)
+
             key = (fn.__name__, identifier)
             now = time.time()
             bucket = [timestamp for timestamp in RATE_LIMIT_BUCKETS.get(key, []) if now - timestamp < window_seconds]

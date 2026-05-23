@@ -214,11 +214,22 @@ if app.config["CREATE_DB_INDEXES"]:
 
 # Extensiones permitidas
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
+IMAGE_SIGNATURES = {
+    'png': (b'\x89PNG\r\n\x1a\n',),
+    'jpg': (b'\xff\xd8\xff',),
+    'jpeg': (b'\xff\xd8\xff',),
+    'gif': (b'GIF87a', b'GIF89a'),
+}
 
 # Función para verificar si el archivo es válido
 def allowed_file(filename):
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def has_valid_image_signature(extension, file_bytes):
+    signatures = IMAGE_SIGNATURES.get(extension, ())
+    return any(file_bytes.startswith(signature) for signature in signatures)
 
 
 def resolve_profile_entity_id(entity_id):
@@ -546,7 +557,11 @@ def update_profile_picture():
             return internal_error("Storage no disponible.")
 
         try:
-            file_bytes = file.read()
+            file_bytes = file.read(app.config["PROFILE_IMAGE_MAX_BYTES"] + 1)
+            if len(file_bytes) > app.config["PROFILE_IMAGE_MAX_BYTES"]:
+                return jsonify({'message': 'La imagen debe pesar máximo 5 MB.'}), 413
+            if not has_valid_image_signature(extension, file_bytes):
+                return jsonify({'message': 'El archivo no parece ser una imagen válida.'}), 400
             supabase.upload_storage(
                 BUCKET_PROFILE_PICTURES,
                 filename,
@@ -880,11 +895,12 @@ def social_suggestions():
         excluded_ids = blocked_user_ids | following_ids | {current_user_id}
         read_model_edges = users_repository.similarity_suggestions(current_user_id, limit=limit, excluded_ids=excluded_ids)
         if read_model_edges:
+            favorites_by_user_id = favorites_repository.list_for_users([item["user"].get("_id") or item["user"].get("id") for item in read_model_edges])
             suggestions = []
             for item in read_model_edges:
                 user = item["user"]
                 edge = item["edge"]
-                favorites = get_user_favorites(user)
+                favorites = favorites_by_user_id.get(str(user.get("_id") or user.get("id")), [])
                 profile = serialize_public_profile(user)
                 profile["counts"] = {
                     "followers": len(user.get("followers", []) or []),
@@ -899,12 +915,14 @@ def social_suggestions():
         current_favorites = get_user_favorites(current_user)
         current_favorite_keys = {favorite_key(item) for item in current_favorites if item.get("entityId")}
 
+        discovered_users = users_repository.discover_profiles(limit=100)
+        favorites_by_user_id = favorites_repository.list_for_users([user.get("_id") or user.get("id") for user in discovered_users])
         candidates = []
-        for user in users_repository.discover_profiles(limit=100):
+        for user in discovered_users:
             candidate_id = str(user.get("_id") or user.get("id"))
             if candidate_id in excluded_ids:
                 continue
-            favorites = get_user_favorites(user)
+            favorites = favorites_by_user_id.get(candidate_id, [])
             candidate_keys = {favorite_key(item) for item in favorites if item.get("entityId")}
             shared_count = len(current_favorite_keys & candidate_keys)
             score = shared_count * 10 + min(len(favorites), 20)

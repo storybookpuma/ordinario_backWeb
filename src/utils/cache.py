@@ -40,6 +40,15 @@ class TimedCache:
         for k in keys_to_remove:
             self._store.pop(k, None)
 
+    def increment(self, key, ttl=None):
+        now = time.time()
+        entry = self._store.get(key)
+        if entry is None or now > entry["expires_at"]:
+            self._store[key] = {"value": 1, "expires_at": now + (ttl or self.default_ttl)}
+            return 1
+        entry["value"] = int(entry["value"]) + 1
+        return entry["value"]
+
     def clear(self):
         self._store.clear()
 
@@ -76,6 +85,13 @@ class RedisCache:
         if keys:
             self.client.delete(*keys)
 
+    def increment(self, key, ttl=None):
+        redis_key = self._key(key)
+        value = self.client.incr(redis_key)
+        if value == 1:
+            self.client.expire(redis_key, ttl or self.default_ttl)
+        return value
+
     def clear(self):
         self.delete_prefix("")
 
@@ -95,7 +111,7 @@ def invalidate_user_home_caches(cache, user_id):
         return
     cache.delete(f"home:feed:{user_id}")
     cache.delete(f"mobile:home:{user_id}")
-    cache.delete_prefix(f"mobile:home:v")
+    cache.delete_prefix(f"mobile:home:v9:{user_id}")
 
 
 def invalidate_user_profile_caches(cache, user_id):

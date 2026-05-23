@@ -4,10 +4,12 @@ try:
     import redis
     from rq import Queue
     from rq.job import Job
+    from rq import Retry
 except ImportError:  # pragma: no cover - optional production dependency
     redis = None
     Queue = None
     Job = None
+    Retry = None
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,22 @@ def create_queue(redis_url, name="default"):
     if not connection or Queue is None:
         return None
     return Queue(name, connection=connection)
+
+
+def enqueue_job(queue, job_func, *args, job_id=None, ttl=3600, result_ttl=3600, failure_ttl=86400, retry_intervals=None, **kwargs):
+    if not queue:
+        return None
+    retry = Retry(max=len(retry_intervals or []), interval=retry_intervals) if Retry and retry_intervals else None
+    return queue.enqueue(
+        job_func,
+        *args,
+        job_id=job_id,
+        ttl=ttl,
+        result_ttl=result_ttl,
+        failure_ttl=failure_ttl,
+        retry=retry,
+        **kwargs,
+    )
 
 
 def fetch_job(redis_url, job_id):

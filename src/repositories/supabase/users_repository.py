@@ -106,17 +106,25 @@ class SupabaseUsersRepository:
             order="score.desc,computed_at.desc",
             limit=max(limit * 3, limit),
         )
-        suggestions = []
+        filtered_rows = []
+        neighbor_ids = []
         for row in rows:
             neighbor_id = str(row.get("neighbor_id") or "")
             if not neighbor_id or neighbor_id in excluded_ids:
                 continue
-            user = self.find_by_id(neighbor_id)
+            filtered_rows.append(row)
+            neighbor_ids.append(neighbor_id)
+            if len(filtered_rows) >= limit:
+                break
+
+        users_by_id = {str(user.get("id") or user.get("_id")): user for user in self.find_many_by_ids(neighbor_ids)}
+        suggestions = []
+        for row in filtered_rows:
+            neighbor_id = str(row.get("neighbor_id") or "")
+            user = users_by_id.get(neighbor_id)
             if not user:
                 continue
             suggestions.append({"user": user, "edge": row})
-            if len(suggestions) >= limit:
-                break
         return suggestions
 
     def upsert_similarity_edges(self, user_id, edges):

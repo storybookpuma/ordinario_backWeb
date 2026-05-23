@@ -5,7 +5,7 @@ import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
 from ..utils.cache import invalidate_user_home_caches, invalidate_user_profile_caches
-from ..services.taste_profile import safe_recompute_taste_profile
+from ..utils.jobs import create_queue, enqueue_job
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("ratings", __name__)
@@ -24,8 +24,9 @@ def _invalidate_rating_cache(entity_type, entity_id, user_id=None):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete(f"details:{entity_type}:{entity_id}")
-        cache.delete_prefix(f"entity_state:")
-        cache.delete_prefix("mobile:entity")
+        if user_id:
+            cache.delete(f"entity_state:{user_id}:{entity_type}:{entity_id}")
+        cache.delete_prefix(f"mobile:entity_public:")
         cache.delete(f"charts:top_rated:{entity_type}:10")
         cache.delete(f"charts:top_rated:{entity_type}:20")
         cache.delete(f"charts:top_rated:{entity_type}:50")
@@ -55,6 +56,29 @@ def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=N
         )
     except Exception:
         logger.exception("Failed to record rating music signal")
+
+
+def _enqueue_taste_profile_recompute(user):
+    queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
+    user_id = str(user.get("_id") or user.get("id"))
+    user_email = user.get("email")
+    if not queue or not user_email:
+        current_app.logger.debug("Taste profile recompute skipped; queue or user email unavailable")
+        return None
+    try:
+        return enqueue_job(
+            queue,
+            "src.jobs.taste_profile.recompute_taste_profile_job",
+            user_email,
+            job_id=f"taste-profile:{user_id}",
+            ttl=900,
+            result_ttl=900,
+            failure_ttl=86400,
+            retry_intervals=[60, 180, 600],
+        )
+    except Exception:
+        current_app.logger.debug("Taste profile recompute enqueue failed for %s", user_id, exc_info=True)
+        return None
 
 
 def _validate_rating_payload(data):
@@ -103,7 +127,7 @@ def rate_entity():
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
-        safe_recompute_taste_profile(repos, user, logger)
+        _enqueue_taste_profile_recompute(user)
         logger.info("Rating summary recalculated")
         return jsonify({
             "message": "Calificación añadida correctamente.",
@@ -143,7 +167,7 @@ def update_rate_entity():
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
-        safe_recompute_taste_profile(repos, user, logger)
+        _enqueue_taste_profile_recompute(user)
         return jsonify({
             "message": "Calificación actualizada correctamente.",
             "averageRating": summary["averageRating"],
@@ -186,7 +210,7 @@ def delete_rate_entity():
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
         _invalidate_rating_cache(entity_type, entity_id, user_id)
         _invalidate_profile_caches(user_id)
-        safe_recompute_taste_profile(repos, user, logger)
+        _enqueue_taste_profile_recompute(user)
         return jsonify({
             "message": "Calificación eliminada correctamente.",
             "averageRating": summary["averageRating"],

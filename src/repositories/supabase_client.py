@@ -1,6 +1,39 @@
 import requests
 
 
+ALLOWED_TABLES = {
+    "app_users",
+    "artist_release_refreshes",
+    "artist_releases",
+    "comment_reactions",
+    "comments",
+    "content_reports",
+    "favorites",
+    "follows",
+    "music_entities",
+    "music_signals",
+    "notifications",
+    "ratings",
+    "reviews",
+    "spotify_import_batches",
+    "spotify_profiles",
+    "spotify_sync_snapshots",
+    "taste_profiles",
+    "user_blocks",
+    "user_notification_counters",
+    "user_similarity_edges",
+}
+
+ALLOWED_RPCS = {
+    "activity_feed",
+    "entity_comment_count",
+    "rating_summary",
+    "top_rated_entities",
+}
+
+ALLOWED_FILTER_SUFFIXES = ("_ilike", "_in", "_lt", "_lte", "_gt", "_gte")
+
+
 class SupabaseRestClient:
     def __init__(self, url, service_role_key):
         self.base_url = f"{url.rstrip('/')}/rest/v1"
@@ -16,6 +49,7 @@ class SupabaseRestClient:
         return rows[0] if rows else None
 
     def select(self, table, limit=None, order=None, offset=None, columns=None, raw_filters=None, **filters):
+        self._validate_table(table)
         params = self._eq_filters(filters)
         if raw_filters:
             params.update(raw_filters)
@@ -38,6 +72,7 @@ class SupabaseRestClient:
         return response.json()
 
     def insert_one(self, table, payload):
+        self._validate_table(table)
         response = self.session.post(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "return=representation"},
@@ -49,6 +84,7 @@ class SupabaseRestClient:
         return rows[0] if rows else None
 
     def insert_many(self, table, payloads, *, returning=True):
+        self._validate_table(table)
         if not payloads:
             return []
         prefer = "return=representation" if returning else "return=minimal"
@@ -62,6 +98,7 @@ class SupabaseRestClient:
         return response.json() if returning else []
 
     def upsert_many(self, table, payloads, *, on_conflict, returning=False):
+        self._validate_table(table)
         if not payloads:
             return []
         prefer = "resolution=merge-duplicates"
@@ -77,6 +114,7 @@ class SupabaseRestClient:
         return response.json() if returning else []
 
     def update(self, table, filters, payload):
+        self._validate_table(table)
         params = self._eq_filters(filters)
         response = self.session.patch(
             f"{self.base_url}/{table}",
@@ -89,6 +127,7 @@ class SupabaseRestClient:
         return response.json()
 
     def delete(self, table, **filters):
+        self._validate_table(table)
         response = self.session.delete(
             f"{self.base_url}/{table}",
             headers=self.headers,
@@ -99,6 +138,7 @@ class SupabaseRestClient:
         return response.text
 
     def delete_where(self, table, filters):
+        self._validate_table(table)
         response = self.session.delete(
             f"{self.base_url}/{table}",
             headers=self.headers,
@@ -109,6 +149,7 @@ class SupabaseRestClient:
         return response.text
 
     def count(self, table, **filters):
+        self._validate_table(table)
         response = self.session.get(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "count=exact"},
@@ -156,6 +197,8 @@ class SupabaseRestClient:
         return f"{base}/storage/v1/object/public/{bucket}/{path}"
 
     def rpc(self, function_name, payload):
+        if function_name not in ALLOWED_RPCS:
+            raise ValueError(f"RPC is not allowed: {function_name}")
         response = self.session.post(
             f"{self.base_url}/rpc/{function_name}",
             headers=self.headers,
@@ -168,6 +211,7 @@ class SupabaseRestClient:
     def _eq_filters(self, filters):
         result = {}
         for key, value in filters.items():
+            self._validate_filter_key(key)
             if key.endswith("_ilike"):
                 result[key.replace("_ilike", "")] = f"ilike.{value}"
             elif key.endswith("_in"):
@@ -185,6 +229,19 @@ class SupabaseRestClient:
             else:
                 result[key] = f"eq.{value}"
         return result
+
+    def _validate_table(self, table):
+        if table not in ALLOWED_TABLES:
+            raise ValueError(f"Table is not allowed: {table}")
+
+    def _validate_filter_key(self, key):
+        base_key = key
+        for suffix in ALLOWED_FILTER_SUFFIXES:
+            if key.endswith(suffix):
+                base_key = key[:-len(suffix)]
+                break
+        if not base_key.replace("_", "").isalnum():
+            raise ValueError(f"Invalid filter key: {key}")
 
 
 def create_supabase_client(app):
