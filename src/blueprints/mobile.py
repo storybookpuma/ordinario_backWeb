@@ -14,7 +14,7 @@ from ..utils.jobs import create_queue
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 bp = Blueprint("mobile", __name__)
-MOBILE_CACHE_VERSION = "v7"
+MOBILE_CACHE_VERSION = "v8"
 
 
 def _repos():
@@ -963,13 +963,13 @@ def _build_top_rated(repos):
     return results
 
 
-def _build_db_home(repos, user, seed=None, personal_overlay=None):
+def _build_db_home(repos, user, seed=None, personal_overlay=None, access_token=None):
     """Build home feed exclusively from database (read model fallback)."""
     seed = _home_seed(user["_id"]) if seed is None else seed
     personal_overlay = personal_overlay or _build_personal_home_overlay(repos, user, seed)
-    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=80))
-    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=80))
-    songs = _resolve_rows_for_home(repos, "song", repos.music_entities.recent_by_type("song", limit=50))
+    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=80), access_token=access_token, max_resolve=4)
+    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=80), access_token=access_token, max_resolve=4)
+    songs = _resolve_rows_for_home(repos, "song", repos.music_entities.recent_by_type("song", limit=50), access_token=access_token, max_resolve=10)
     top_rated = _build_top_rated(repos)
 
     following_ids = user.get("following", [])
@@ -996,16 +996,19 @@ def _build_db_home(repos, user, seed=None, personal_overlay=None):
     except Exception:
         current_app.logger.warning("Activity feed RPC failed in mobile_home fallback")
 
-    mixed_albums = _interleave_pools([personal_overlay.get("albums"), albums], 40, seed)
-    mixed_artists = _interleave_pools([personal_overlay.get("artists"), artists], 40, seed + 5)
-    mixed_songs = _interleave_pools([personal_overlay.get("recentlyListened"), songs], 12, seed + 9)
+    albums_with_images = [card for card in albums if card.get("image")]
+    artists_with_images = [card for card in artists if card.get("image")]
+    songs_with_images = [card for card in songs if card.get("image")]
+    mixed_albums = _interleave_pools([personal_overlay.get("albums"), albums_with_images], 40, seed)
+    mixed_artists = _interleave_pools([personal_overlay.get("artists"), artists_with_images], 40, seed + 5)
+    mixed_songs = _interleave_pools([personal_overlay.get("recentlyListened"), songs_with_images], 12, seed + 9)
 
     return {
         "albums": mixed_albums[:20],
         "artists": mixed_artists[:20],
         "recentlyListened": mixed_songs[:12],
-        "moreAlbums": _interleave_pools([personal_overlay.get("moreAlbums"), mixed_albums[20:], albums[20:]], 20, seed + 13),
-        "moreArtists": _interleave_pools([personal_overlay.get("moreArtists"), mixed_artists[20:], artists[20:]], 20, seed + 17),
+        "moreAlbums": _interleave_pools([personal_overlay.get("moreAlbums"), mixed_albums[20:], albums_with_images[20:]], 20, seed + 13),
+        "moreArtists": _interleave_pools([personal_overlay.get("moreArtists"), mixed_artists[20:], artists_with_images[20:]], 20, seed + 17),
         "topRated": top_rated,
         "activity": activity,
         "source": "read_model_personalized",
@@ -1184,11 +1187,11 @@ def mobile_home():
 
         if spotify_ok and spotify_payload:
             # Always enrich with DB data for sections Spotify can't provide
-            db_payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay)
+            db_payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay, access_token=access_token)
             payload = _blend_fresh_home_payload(spotify_payload, db_payload, personal_overlay, seed)
             ttl = 300  # 5 min for Spotify-enriched data
         else:
-            payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay)
+            payload = _build_db_home(repos, user, seed=seed, personal_overlay=personal_overlay, access_token=access_token)
             ttl = 180  # 3 min for DB-only fallback
 
         if cache:
