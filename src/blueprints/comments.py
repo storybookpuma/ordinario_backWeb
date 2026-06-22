@@ -26,7 +26,7 @@ def _get_repos():
 
 
 def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    finder = getattr(repos.users, "find_basic_by_email", None) or repos.users.find_by_email
     return finder(email)
 
 

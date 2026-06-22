@@ -1,5 +1,7 @@
 from datetime import datetime
 
+from .services.entitlements import is_plus_user
+
 
 def serialize_current_user(user):
     user_id = user.get("_id") or user.get("id")
@@ -15,7 +17,10 @@ def serialize_current_user(user):
         "trivia_scores": user.get("trivia_scores", []),
         "spotify_connected": bool(user.get("spotify_refresh_token") or user.get("spotify_access_token")),
         "plan": plan,
-        "is_plus": plan == "plus",
+        "is_plus": is_plus_user(user),
+        "plus_expires_at": user.get("plus_expires_at"),
+        "plus_started_at": user.get("plus_started_at"),
+        "plus_source": user.get("plus_source"),
         "last_spotify_sync_at": user.get("last_spotify_sync_at"),
         "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
     }

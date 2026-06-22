@@ -48,7 +48,7 @@ def get_valid_spotify_token(user_email, users_repository):
             logger.error("Spotify access token not found for user.")
             return None
 
-        if token_info['expires_at'] - int(time.time()) < 60:
+        if not token_info['expires_at'] or token_info['expires_at'] - int(time.time()) < 60:
             logger.info("Attempting to refresh Spotify token.")
             sp_oauth = create_spotify_oauth(user_email)
             try:

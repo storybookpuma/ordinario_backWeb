@@ -23,11 +23,12 @@ class SupabaseUsersRepository:
     def find_by_username(self, username):
         return self._to_app_user(self.client.select_one(self.table, username=username))
 
-    def find_by_id(self, user_id):
-        return self._to_app_user(self.client.select_one(self.table, id=user_id))
+    def find_by_id(self, user_id, include_social=True):
+        return self._to_app_user(self.client.select_one(self.table, id=user_id), include_social=include_social)
 
     def get_profile_entity_id(self, user_id):
-        return str(user_id) if self.find_by_id(user_id) else None
+        row = self.client.select_one(self.table, id=str(user_id), columns="id")
+        return str(user_id) if row else None
 
     def search_profiles(self, query, limit, offset=0):
         users = self.client.select(
@@ -37,7 +38,7 @@ class SupabaseUsersRepository:
             offset=offset,
             order="username.asc",
         )
-        return [self._to_app_user(user) for user in users]
+        return [self._to_app_user(user, include_social=False) for user in users]
 
     def create(self, user):
         payload = {
@@ -83,7 +84,7 @@ class SupabaseUsersRepository:
     def recent_active_sessions(self, limit=25):
         rows = self.client.select(
             self.table,
-            columns="id,email,username,profile_picture,spotify_access_token,spotify_refresh_token,spotify_token_expires_at,plan,last_spotify_sync_at,last_taste_profile_computed_at",
+            columns="id,email,username,profile_picture,spotify_access_token,spotify_refresh_token,spotify_token_expires_at,plan,plus_expires_at,plus_started_at,plus_source,last_spotify_sync_at,last_taste_profile_computed_at",
             order="updated_at.desc",
             limit=limit,
         )
@@ -92,11 +93,11 @@ class SupabaseUsersRepository:
     def discover_profiles(self, limit=100):
         rows = self.client.select(
             self.table,
-            columns="id,email,username,profile_picture,plan,last_spotify_sync_at,last_taste_profile_computed_at,updated_at",
+            columns="id,email,username,profile_picture,plan,plus_expires_at,plus_started_at,plus_source,last_spotify_sync_at,last_taste_profile_computed_at,updated_at",
             order="updated_at.desc",
             limit=limit,
         )
-        return [self._to_app_user(user) for user in rows]
+        return [self._to_app_user(user, include_social=False) for user in rows]
 
     def similarity_suggestions(self, user_id, limit=10, excluded_ids=None):
         excluded_ids = set(str(item) for item in (excluded_ids or set()))
@@ -144,7 +145,7 @@ class SupabaseUsersRepository:
             return []
         return self.client.upsert_many("user_similarity_edges", payloads, on_conflict="user_id,neighbor_id", returning=False)
 
-    def _to_app_user(self, user):
+    def _to_app_user(self, user, include_social=True):
         if not user:
             return None
 
@@ -157,13 +158,15 @@ class SupabaseUsersRepository:
             "password": user.get("password_hash"),
             "profile_picture": user.get("profile_picture", ""),
             "favorites": [],
-            "followers": self._followers_for_user(user_id),
-            "following": self._following_for_user(user_id),
+            "followers": self._followers_for_user(user_id) if include_social else [],
+            "following": self._following_for_user(user_id) if include_social else [],
             "spotify_access_token": user.get("spotify_access_token"),
             "spotify_refresh_token": user.get("spotify_refresh_token"),
             "spotify_token_expires_at": user.get("spotify_token_expires_at"),
             "plan": user.get("plan", "free"),
             "plus_expires_at": user.get("plus_expires_at"),
+            "plus_started_at": user.get("plus_started_at"),
+            "plus_source": user.get("plus_source"),
             "last_spotify_sync_at": user.get("last_spotify_sync_at"),
             "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
         }
@@ -182,6 +185,8 @@ class SupabaseUsersRepository:
             "spotify_token_expires_at": user.get("spotify_token_expires_at"),
             "plan": user.get("plan", "free"),
             "plus_expires_at": user.get("plus_expires_at"),
+            "plus_started_at": user.get("plus_started_at"),
+            "plus_source": user.get("plus_source"),
             "last_spotify_sync_at": user.get("last_spotify_sync_at"),
             "last_taste_profile_computed_at": user.get("last_taste_profile_computed_at"),
             "favorites": [],

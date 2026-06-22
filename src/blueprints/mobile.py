@@ -4,11 +4,13 @@ from copy import deepcopy
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import os
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
 
 from ..spotify_integration import get_valid_spotify_token
+from ..services.entitlements import is_plus_user
 from ..utils.api import get_int_arg, rate_limit, json_error, internal_error
 from ..utils.jobs import create_queue, enqueue_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
@@ -97,9 +99,7 @@ def _comment_count(repos, entity_type, entity_id):
 
 
 def _is_plus(user):
-    if not user:
-        return False
-    return user.get("plan") == "plus"
+    return is_plus_user(user)
 
 
 def _parse_datetime(value):
@@ -1066,7 +1066,7 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
 def _backfill_authorized():
     secret = os.getenv("BACKFILL_SECRET")
     provided = request.headers.get("X-Backfill-Secret")
-    return bool(secret and provided and provided == secret)
+    return bool(secret and provided and hmac.compare_digest(secret, provided))
 
 
 def _candidate_incomplete_rows(repos, scan_limit):

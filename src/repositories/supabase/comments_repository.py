@@ -22,18 +22,26 @@ class SupabaseCommentsRepository:
         if comment.get("parent_id"):
             payload["parent_id"] = comment["parent_id"]
         row = self.client.insert_one(self.comments_table, payload)
-        return self._to_app_comment(row)
+        if not row:
+            return None
+        return self._to_app_comments([row])[0]
 
     def find_by_id(self, comment_id):
-        return self._to_app_comment(self.client.select_one(self.comments_table, id=str(comment_id)))
+        row = self.client.select_one(self.comments_table, id=str(comment_id))
+        if not row:
+            return None
+        return self._to_app_comments([row])[0]
 
     def find_for_entity(self, comment_id, entity_type, entity_id):
-        return self._to_app_comment(self.client.select_one(
+        row = self.client.select_one(
             self.comments_table,
             id=str(comment_id),
             entity_type=entity_type,
             entity_id=str(entity_id),
-        ))
+        )
+        if not row:
+            return None
+        return self._to_app_comments([row])[0]
 
     def delete_by_id(self, comment_id):
         return self.client.delete(self.comments_table, id=str(comment_id))
@@ -169,31 +177,6 @@ class SupabaseCommentsRepository:
             comment_id=str(comment_id),
             user_id=str(user_id),
         )
-
-    def _to_app_comment(self, comment):
-        if not comment:
-            return None
-
-        user = self.client.select_one(self.users_table, id=comment["user_id"])
-        reactions = self.client.select(self.reactions_table, comment_id=comment["id"])
-        liked_by = [reaction["user_id"] for reaction in reactions if reaction["reaction"] == "like"]
-
-        return {
-            "_id": comment["id"],
-            "entity_type": comment["entity_type"],
-            "entity_id": comment["entity_id"],
-            "user_id": comment["user_id"],
-            "username": user.get("username", "") if user else "",
-            "user_photo": user.get("profile_picture", "") if user else "",
-            "user_email": user.get("email", "") if user else "",
-            "comment_text": comment["comment_text"],
-            "name": comment.get("name"),
-            "image": comment.get("image"),
-            "artist": comment.get("artist"),
-            "timestamp": self._parse_timestamp(comment["created_at"]),
-            "likes": len(liked_by),
-            "liked_by": liked_by,
-        }
 
     def _to_app_comments(self, comments):
         if not comments:

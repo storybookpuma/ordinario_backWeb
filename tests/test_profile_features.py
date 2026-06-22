@@ -34,6 +34,11 @@ class FakeFavoritesRepository:
         return user.get("favorites", []) if user else []
 
 
+class FakeSpotifyImportBatchesRepository:
+    def latest_completed_for_user(self, user_id):
+        return None
+
+
 class FakeUsersRepository:
     def __init__(self):
         self.users = {
@@ -113,6 +118,7 @@ class ProfileFeatureTests(unittest.TestCase):
             ratings=SimpleNamespace(client=fake_client),
             favorites=SimpleNamespace(client=fake_client),
             comments=SimpleNamespace(client=fake_client),
+            spotify_import_batches=FakeSpotifyImportBatchesRepository(),
         )
         self.client = self.app_module.app.test_client()
         with self.app_module.app.app_context():

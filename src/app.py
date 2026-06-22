@@ -1,7 +1,7 @@
 from flask import Flask, request, jsonify, redirect, g
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone, timedelta
-from flask_jwt_extended import JWTManager, create_access_token, get_jwt_identity, jwt_required
+from flask_jwt_extended import JWTManager, create_access_token, get_jwt, get_jwt_identity, jwt_required
 from marshmallow import Schema, fields, ValidationError
 from dotenv import load_dotenv
 from urllib.parse import urlencode
@@ -110,7 +110,7 @@ def build_frontend_redirect_url(return_url, params):
 
 
 def create_session_token(email):
-    return create_access_token(identity=email, expires_delta=timedelta(days=30))
+    return create_access_token(identity=email, expires_delta=timedelta(days=7))
 
 
 def validate_password_strength(password):
@@ -168,6 +168,19 @@ app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=
 app.extensions["spotify_auth_codes"] = TimedCache(default_ttl=600)
 
 jwt = JWTManager(app)
+
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    jti = jwt_payload.get("jti")
+    if not jti:
+        return False
+    cache = app.extensions.get("cache")
+    if not cache:
+        return False
+    return cache.get(f"jwt:blocklist:{jti}") is not None
+
+
 if app.config["CORS_ORIGINS"]:
     CORS(app, origins=app.config["CORS_ORIGINS"])
 elif not app.config["IS_PRODUCTION"]:
@@ -334,8 +347,9 @@ def basic_music_entity(entity_type, spotify_id):
 
 
 # Registrar blueprints
-from .blueprints import comments, favorites, mobile, notifications, ratings, reviews, social, spotify_data
+from .blueprints import billing, comments, favorites, mobile, notifications, ratings, reviews, social, spotify_data
 
+app.register_blueprint(billing.bp)
 app.register_blueprint(comments.bp)
 app.register_blueprint(favorites.bp)
 app.register_blueprint(mobile.bp)
@@ -660,6 +674,26 @@ def get_current_user():
         return internal_error("Error al obtener el usuario.")
 
 
+@app.route('/logout', methods=['POST'])
+@jwt_required()
+@rate_limit(20)
+def logout():
+    try:
+        jwt_data = get_jwt()
+        jti = jwt_data.get("jti")
+        if jti:
+            cache = app.extensions.get("cache")
+            if cache:
+                exp = jwt_data.get("exp")
+                now = int(datetime.now(timezone.utc).timestamp())
+                ttl = max(1, exp - now) if exp else 7 * 24 * 3600
+                cache.set(f"jwt:blocklist:{jti}", True, ttl=ttl)
+        return jsonify({"message": "Sesión cerrada."}), 200
+    except Exception:
+        logger.exception("Error al cerrar sesión")
+        return internal_error("Error al cerrar sesión.")
+
+
 def normalize_search_query(query):
     return " ".join((query or "").strip().lower().split())
 
@@ -953,258 +987,6 @@ def social_suggestions():
         return internal_error("Error al obtener sugerencias sociales.")
 
 
-# ------------------------------ Endpoints de HomeScreen ----------------------------------
-
-@app.route('/top_albums_global', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def top_albums_global():
-    limit = get_int_arg('limit', 20, minimum=1, maximum=50)
-    offset = get_int_arg('offset', 0, minimum=0)
-
-    cache_key = f"top:albums:{limit}:{offset}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"albums": cached}), 200
-
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
-    if not access_token:
-        logger.error("Token de acceso no disponible para /top_albums_global.")
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para ver los álbumes top."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        new_releases = sp.new_releases(limit=limit, offset=offset, country='US')
-
-        albums = []
-        for album in new_releases['albums']['items']:
-            album_info = {
-                "id": album['id'],
-                "name": album['name'],
-                "artists": [artist['name'] for artist in album['artists']],
-                "url": album['external_urls']['spotify'],
-                "cover_image": album['images'][0]['url'] if album['images'] else None,
-                "type": album['album_type']
-            }
-            albums.append(album_info)
-
-        app.extensions["cache"].set(cache_key, albums, ttl=600)
-        return jsonify({"albums": albums}), 200
-
-    except spotipy.exceptions.SpotifyException as e:
-        logger.error("SpotifyException en /top_albums_global: %s", e)
-        return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-    except Exception as e:
-        logger.error("Error general en /top_albums_global: %s", e)
-        return internal_error("Error al obtener los álbumes top.")
-
-
-@app.route('/top_artists_global', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def top_artists_global():
-    limit = get_int_arg('limit', 20, minimum=1, maximum=50)
-    offset = get_int_arg('offset', 0, minimum=0)
-
-    cache_key = f"top:artists:{limit}:{offset}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"artists": cached}), 200
-
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
-    if not access_token:
-        logger.error("Token de acceso no disponible para /top_artists_global.")
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para ver los artistas top."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=30)
-        new_releases = sp.new_releases(limit=50, country='US')
-
-        artists_dict = {}
-        for album in new_releases['albums']['items']:
-            for artist in album['artists']:
-                artist_id = artist['id']
-                if artist_id not in artists_dict:
-                    artists_dict[artist_id] = {
-                        "id": artist_id,
-                        "name": artist['name'],
-                        "image": None,
-                        "url": None,
-                        "popularity": 0
-                    }
-
-        artist_ids = list(artists_dict.keys())
-        for i in range(0, len(artist_ids), 50):
-            batch_ids = artist_ids[i:i + 50]
-            try:
-                artists_info = sp.artists(batch_ids)['artists']
-            except requests.exceptions.ReadTimeout:
-                logger.error("Timeout al obtener detalles de artistas.")
-                return jsonify({"message": "La solicitud a Spotify ha tardado demasiado. Por favor, intenta nuevamente más tarde."}), 504
-            except spotipy.exceptions.SpotifyException as e:
-                logger.error("SpotifyException en detalles de artistas: %s", e)
-                return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-
-            for artist_info in artists_info:
-                if artist_info:
-                    artists_dict[artist_info['id']]['image'] = artist_info['images'][0]['url'] if artist_info['images'] else None
-                    artists_dict[artist_info['id']]['url'] = artist_info['external_urls']['spotify']
-                    artists_dict[artist_info['id']]['popularity'] = artist_info.get('popularity', 0)
-
-        artists_list = list(artists_dict.values())
-        artists_sorted = sorted(artists_list, key=lambda x: x['popularity'], reverse=True)
-        paginated_artists = artists_sorted[offset:offset + limit]
-
-        response_artists = []
-        for artist in paginated_artists:
-            artist_info = {
-                "id": artist['id'],
-                "name": artist['name'],
-                "image": artist['image'],
-                "url": artist['url']
-            }
-            response_artists.append(artist_info)
-
-        app.extensions["cache"].set(cache_key, response_artists, ttl=600)
-        return jsonify({"artists": response_artists}), 200
-
-    except requests.exceptions.ReadTimeout:
-        logger.error("Timeout al obtener nuevos lanzamientos de Spotify.")
-        return jsonify({"message": "La solicitud a Spotify ha tardado demasiado. Por favor, intenta nuevamente más tarde."}), 504
-    except spotipy.exceptions.SpotifyException as e:
-        logger.error("SpotifyException en /top_artists_global: %s", e)
-        return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-    except Exception as e:
-        logger.error("Error general en /top_artists_global: %s", e)
-        return internal_error("Error al obtener los artistas top.")
-
-
-@app.route('/home/feed', methods=['GET'])
-@jwt_required()
-@rate_limit(80)
-def home_feed():
-    """Single mobile home payload to avoid multiple startup round trips."""
-    user_email = get_jwt_identity()
-    user = get_current_session_user()
-    if not user:
-        return jsonify({"message": "Usuario no encontrado."}), 404
-
-    cache_key = f"home:feed:{user['_id']}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify(cached), 200
-
-    access_token = get_valid_spotify_token(user_email, users_repository)
-    payload = {
-        "albums": [],
-        "artists": [],
-        "recentlyListened": [],
-        "moreAlbums": [],
-        "moreArtists": [],
-        "topRated": [],
-        "activity": [],
-        "requiresReconnect": not bool(access_token),
-    }
-
-    if access_token:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=5)
-        releases = []
-        try:
-            releases = sp.new_releases(limit=50, offset=0, country='US')['albums']['items']
-            albums = [{
-                "id": album['id'],
-                "name": album['name'],
-                "artists": [artist['name'] for artist in album['artists']],
-                "url": album['external_urls']['spotify'],
-                "cover_image": album['images'][0]['url'] if album['images'] else None,
-                "type": album['album_type'],
-                "release_date": album.get('release_date'),
-                "total_tracks": album.get('total_tracks'),
-            } for album in releases]
-            payload["albums"] = albums[:20]
-            payload["moreAlbums"] = albums[20:40]
-        except Exception:
-            logger.exception("Spotify releases part of home feed failed")
-
-        try:
-            artist_ids = []
-            seen_artists = set()
-            for album in releases:
-                for artist in album['artists']:
-                    if artist['id'] not in seen_artists:
-                        seen_artists.add(artist['id'])
-                        artist_ids.append(artist['id'])
-            artist_rows = []
-            if artist_ids:
-                for artist in sp.artists(artist_ids[:50]).get('artists', []):
-                    if artist:
-                        artist_rows.append({
-                            "id": artist['id'],
-                            "name": artist['name'],
-                            "image": artist['images'][0]['url'] if artist['images'] else None,
-                            "url": artist['external_urls']['spotify'],
-                            "popularity": artist.get('popularity', 0),
-                            "genres": artist.get('genres', []),
-                        })
-            artist_rows.sort(key=lambda item: item.get('popularity', 0), reverse=True)
-            payload["artists"] = artist_rows[:20]
-            payload["moreArtists"] = artist_rows[20:40]
-        except Exception:
-            logger.exception("Spotify artists part of home feed failed")
-
-        try:
-            recently_played = sp.current_user_recently_played(limit=10)
-            payload["recentlyListened"] = [{
-                'id': item['track']['id'],
-                'name': item['track']['name'],
-                'artist': ', '.join([artist['name'] for artist in item['track']['artists']]),
-                'album': item['track']['album']['name'],
-                'cover_image': item['track']['album']['images'][0]['url'] if item['track']['album']['images'] else None,
-                'url': item['track']['external_urls']['spotify'],
-            } for item in recently_played.get('items', [])]
-        except Exception:
-            logger.exception("Spotify recently played part of home feed failed")
-
-    try:
-        payload["topRated"] = [{
-            "entityId": item["_id"],
-            "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
-            "ratingCount": item["ratingCount"],
-            "name": item.get("name") or item["_id"],
-            "image": item.get("image"),
-            "artist": item.get("artist"),
-        } for item in ratings_repository.top_rated('song', 10)]
-    except Exception:
-        logger.exception("Top rated part of home feed failed")
-
-    try:
-        following_ids = user.get('following', [])
-        relevant_ids = list(set(following_ids + [str(user['_id'])]))
-        rows = repositories.ratings.client.rpc("activity_feed", {
-            "p_user_ids": relevant_ids,
-            "p_limit": 10,
-        })
-        payload["activity"] = [{
-            "type": row.get("type"),
-            "entityType": row.get("entity_type"),
-            "entityId": row.get("entity_id"),
-            "username": row.get("username") or "Usuario",
-            "userPhoto": row.get("user_photo"),
-            "text": row.get("text"),
-            "rating": row.get("rating"),
-            "name": row.get("name"),
-            "image": row.get("image"),
-            "artist": row.get("artist"),
-            "timestamp": row.get("occurred_at"),
-        } for row in rows]
-    except Exception:
-        logger.exception("Activity part of home feed failed")
-
-    app.extensions["cache"].set(cache_key, payload, ttl=180)
-    return jsonify(payload), 200
-
 
 @app.route('/videos', methods=['GET'])
 @rate_limit(60)
@@ -1213,6 +995,9 @@ def get_videos():
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
         return jsonify({"videos": cached}), 200
+
+    if not YOUTUBE_API_KEY:
+        return jsonify({"videos": []}), 200
 
     youtube_url = "https://www.googleapis.com/youtube/v3/search"
     params = {
@@ -1230,16 +1015,24 @@ def get_videos():
         response.raise_for_status()
 
         videos = response.json().get("items", [])
-        formatted_videos = [
-            {
-                "title": video['snippet']['title'],
-                "channel": video['snippet']['channelTitle'],
-                "thumbnail": video['snippet']['thumbnails']['high']['url'],
-                "videoId": video['id']['videoId'],
-                "url": f"https://www.youtube.com/watch?v={video['id']['videoId']}"
-            }
-            for video in videos
-        ]
+        formatted_videos = []
+        for video in videos:
+            snippet = video.get("snippet") or {}
+            video_id = (video.get("id") or {}).get("videoId")
+            if not video_id:
+                continue
+            thumbnails = snippet.get("thumbnails") or {}
+            thumbnail = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url")
+            formatted_videos.append({
+                "title": snippet.get("title"),
+                "artist": snippet.get("channelTitle"),
+                "channel": snippet.get("channelTitle"),
+                "thumbnail": thumbnail,
+                "image": thumbnail,
+                "videoId": video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "source": "youtube",
+            })
         app.extensions["cache"].set(cache_key, formatted_videos, ttl=600)
         return jsonify({"videos": formatted_videos}), 200
 
@@ -1251,253 +1044,6 @@ def get_videos():
         logger.error("Error al obtener videos: %s", err)
         return jsonify({"error": "Error al obtener los videos"}), 500
 
-
-@app.route('/song_details', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def song_details():
-    song_id = request.args.get('song_id')
-    if not song_id:
-        return jsonify({"message": "Se requiere el ID de la canción."}), 400
-
-    cache_key = f"details:song:{song_id}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        current_user = get_current_basic_user()
-        cached = {**cached, **user_entity_state(current_user, 'song', song_id)}
-        return jsonify({'song': cached}), 200
-
-    current_user_email = get_jwt_identity()
-    current_user = get_current_basic_user()
-    access_token = get_valid_spotify_token(current_user_email, users_repository)
-    if not access_token:
-        cached_entity = basic_music_entity('song', song_id)
-        if cached_entity:
-            rating_summary = ratings_repository.summarize_entity('song', song_id)
-            cached_entity['averageRating'] = rating_summary['averageRating']
-            cached_entity['ratingCount'] = rating_summary['ratingCount']
-            cached_entity['ratingDistribution'] = rating_summary['ratingDistribution']
-            cached_entity.update(user_entity_state(current_user, 'song', song_id))
-            return jsonify({'song': cached_entity}), 200
-        return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        track = sp.track(song_id)
-
-        song_info = {
-            "id": track['id'],
-            "name": track['name'],
-            "artists": [artist['name'] for artist in track['artists']],
-            "artist_ids": [artist['id'] for artist in track['artists']],
-            "album": track['album']['name'],
-            "album_id": track['album']['id'],
-            "cover_image": track['album']['images'][0]['url'] if track['album']['images'] else None,
-            "duration_ms": track['duration_ms'],
-            "popularity": track['popularity'],
-            "preview_url": track['preview_url'],
-            "url": track['external_urls']['spotify'],
-            "release_date": track['album']['release_date'],
-        }
-
-        # Obtener detalles adicionales de los artistas
-        artist_ids = song_info['artist_ids']
-        artists = sp.artists(artist_ids)['artists']
-        genres = []
-        followers = 0
-        for artist in artists:
-            genres.extend(artist['genres'])
-            followers += artist['followers']['total']
-        song_info['genres'] = genres
-        song_info['followers'] = followers
-
-        rating_summary = ratings_repository.summarize_entity('song', song_id)
-        song_info['averageRating'] = rating_summary['averageRating']
-        song_info['ratingCount'] = rating_summary['ratingCount']
-        song_info['ratingDistribution'] = rating_summary['ratingDistribution']
-        song_info.update(user_entity_state(current_user, 'song', song_id))
-        cache_music_entity(
-            'song',
-            song_id,
-            song_info['name'],
-            image=song_info.get('cover_image'),
-            artist=', '.join(song_info.get('artists') or []),
-            album=song_info.get('album'),
-            spotify_url=song_info.get('url'),
-            metadata={
-                'artist_ids': song_info.get('artist_ids'),
-                'album_id': song_info.get('album_id'),
-                'duration_ms': song_info.get('duration_ms'),
-                'popularity': song_info.get('popularity'),
-                'preview_url': song_info.get('preview_url'),
-                'release_date': song_info.get('release_date'),
-                'genres': song_info.get('genres'),
-                'followers': song_info.get('followers'),
-            },
-        )
-
-        app.extensions["cache"].set(cache_key, {k: v for k, v in song_info.items() if k not in ('userRating', 'isFavorite')}, ttl=600)
-        return jsonify({'song': song_info}), 200
-
-    except spotipy.exceptions.SpotifyException as e:
-        return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-    except Exception as e:
-        logger.exception("Error al obtener detalles de canción")
-        return internal_error("Error al obtener los detalles de la canción.")
-
-
-@app.route('/album_details', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def album_details():
-    album_id = request.args.get('album_id')
-    if not album_id:
-        return jsonify({"message": "Se requiere el ID del álbum."}), 400
-
-    cache_key = f"details:album:{album_id}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        current_user = get_current_basic_user()
-        cached = {**cached, **user_entity_state(current_user, 'album', album_id)}
-        return jsonify({'album': cached}), 200
-
-    current_user_email = get_jwt_identity()
-    current_user = get_current_basic_user()
-    access_token = get_valid_spotify_token(current_user_email, users_repository)
-    if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        album = sp.album(album_id)
-
-        album_info = {
-            "id": album['id'],
-            "name": album['name'],
-            "artists": [artist['name'] for artist in album['artists']],
-            "artist_ids": [artist['id'] for artist in album['artists']],
-            "cover_image": album['images'][0]['url'] if album['images'] else None,
-            "release_date": album['release_date'],
-            "total_tracks": album['total_tracks'],
-            "url": album['external_urls']['spotify'],
-            "tracks": []
-        }
-
-        for track in album['tracks']['items']:
-            track_info = {
-                "id": track['id'],
-                "name": track['name'],
-                "duration_ms": track['duration_ms'],
-                "preview_url": track['preview_url'],
-                "url": track['external_urls']['spotify'],
-                "track_number": track['track_number'],
-                "artists": [artist['name'] for artist in track['artists']],
-                "artist_ids": [artist['id'] for artist in track['artists']],
-            }
-            album_info['tracks'].append(track_info)
-
-        rating_summary = ratings_repository.summarize_entity('album', album_id)
-        album_info['averageRating'] = rating_summary['averageRating']
-        album_info['ratingCount'] = rating_summary['ratingCount']
-        album_info['ratingDistribution'] = rating_summary['ratingDistribution']
-        album_info.update(user_entity_state(current_user, 'album', album_id))
-        cache_music_entity(
-            'album',
-            album_id,
-            album_info['name'],
-            image=album_info.get('cover_image'),
-            artist=', '.join(album_info.get('artists') or []),
-            spotify_url=album_info.get('url'),
-            metadata={
-                'artist_ids': album_info.get('artist_ids'),
-                'release_date': album_info.get('release_date'),
-                'total_tracks': album_info.get('total_tracks'),
-                'tracks': album_info.get('tracks'),
-            },
-        )
-
-        app.extensions["cache"].set(cache_key, {k: v for k, v in album_info.items() if k not in ('userRating', 'isFavorite')}, ttl=600)
-        return jsonify({'album': album_info}), 200
-
-    except spotipy.exceptions.SpotifyException as e:
-        return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-    except Exception as e:
-        logger.exception("Error al obtener detalles de álbum")
-        return internal_error("Error al obtener los detalles del álbum.")
-
-
-@app.route('/artist_details', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def artist_details():
-    artist_id = request.args.get('artist_id')
-    if not artist_id:
-        return jsonify({"message": "Se requiere el ID del artista."}), 400
-
-    cache_key = f"details:artist:{artist_id}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        current_user = get_current_basic_user()
-        artist = {**cached['artist'], **user_entity_state(current_user, 'artist', artist_id)}
-        cached = {**cached, 'artist': artist}
-        return jsonify({'artist': cached['artist'], 'albums': cached['albums']}), 200
-
-    current_user_email = get_jwt_identity()
-    current_user = get_current_basic_user()
-    access_token = get_valid_spotify_token(current_user_email, users_repository)
-    if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        artist = sp.artist(artist_id)
-        albums = sp.artist_albums(artist_id, album_type='album')['items']
-
-        artist_info = {
-            'id': artist['id'],
-            'name': artist['name'],
-            'image': artist['images'][0]['url'] if artist['images'] else None,
-            'genres': artist['genres'],
-            'popularity': artist['popularity'],
-            'followers': artist['followers']['total'],
-        }
-
-        albums_info = []
-        for album in albums:
-            albums_info.append({
-                'id': album['id'],
-                'title': album['name'],
-                'image': album['images'][0]['url'] if album['images'] else None,
-                'release_date': album['release_date'],
-            })
-
-        rating_summary = ratings_repository.summarize_entity('artist', artist_id)
-        artist_info['averageRating'] = rating_summary['averageRating']
-        artist_info['ratingCount'] = rating_summary['ratingCount']
-        artist_info['ratingDistribution'] = rating_summary['ratingDistribution']
-        artist_info.update(user_entity_state(current_user, 'artist', artist_id))
-        cache_music_entity(
-            'artist',
-            artist_id,
-            artist_info['name'],
-            image=artist_info.get('image'),
-            artist=artist_info.get('name'),
-            metadata={
-                'genres': artist_info.get('genres'),
-                'popularity': artist_info.get('popularity'),
-                'followers': artist_info.get('followers'),
-            },
-        )
-
-        app.extensions["cache"].set(cache_key, {'artist': {k: v for k, v in artist_info.items() if k not in ('userRating', 'isFavorite')}, 'albums': albums_info}, ttl=600)
-        return jsonify({'artist': artist_info, 'albums': albums_info}), 200
-
-    except spotipy.exceptions.SpotifyException as e:
-        return jsonify({"message": f"Error con la API de Spotify: {e.msg}"}), e.http_status
-    except Exception as e:
-        logger.exception("Error al obtener detalles de artista")
-        return internal_error("Error al obtener los detalles del artista.")
-    
 
 @app.route('/profile_details', methods=['GET'])
 @jwt_required()
@@ -1676,91 +1222,6 @@ def profile_compatibility():
         return internal_error("Error al calcular compatibilidad musical.")
 
 
-
-
-@app.route('/album_tracks', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def get_album_tracks():
-    album_id = request.args.get('album_id')
-    if not album_id:
-        return jsonify({"message": "Se requiere el ID del álbum."}), 400
-
-    cache_key = f"tracks:album:{album_id}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"tracks": cached}), 200
-
-    current_user = get_jwt_identity()
-    access_token = get_valid_spotify_token(current_user, users_repository)
-    if not access_token:
-        return jsonify({"message": "Por favor, inicia sesión en Spotify para ver las canciones del álbum."}), 401
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        album_tracks_results = sp.album_tracks(album_id)
-
-        tracks = []
-        for item in album_tracks_results['items']:
-            track_info = {
-                "name": item['name'],
-                "track_number": item['track_number'],
-                "duration_ms": item['duration_ms'],
-                "preview_url": item.get('preview_url'),
-                "url": item['external_urls']['spotify']
-            }
-            tracks.append(track_info)
-
-        app.extensions["cache"].set(cache_key, tracks, ttl=600)
-        return jsonify({"tracks": tracks}), 200
-
-    except Exception as e:
-        logger.exception("Error al obtener canciones del álbum")
-        return internal_error("Error al obtener las canciones del álbum.")
-
-
-# Comments, favorites, ratings, and social routes have been moved to blueprints.
-
-
-
-@app.route('/recently_listened', methods=['GET'])
-@jwt_required()
-@rate_limit(60)
-def recently_listened():
-    user_email = get_jwt_identity()
-    cache_key = f"recently_listened:{user_email}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({'songs': cached}), 200
-
-    access_token = get_valid_spotify_token(user_email, users_repository)
-    if not access_token:
-        return jsonify({
-            'is_playing': False,
-            'item': None,
-            'requires_reconnect': True,
-            'message': 'Por favor, vuelve a conectar Spotify.',
-        }), 200
-
-    try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-        recently_played = sp.current_user_recently_played(limit=10)
-        songs = []
-        for item in recently_played['items']:
-            track = item['track']
-            songs.append({
-                'id': track['id'],
-                'name': track['name'],
-                'artist': ', '.join([artist['name'] for artist in track['artists']]),
-                'album': track['album']['name'],
-                'cover_image': track['album']['images'][0]['url'] if track['album']['images'] else None,
-                'url': track['external_urls']['spotify'],
-            })
-        app.extensions["cache"].set(cache_key, songs, ttl=300)
-        return jsonify({'songs': songs}), 200
-    except Exception as e:
-        logger.exception("Error al obtener recently listened")
-        return jsonify({'error': 'Error al obtener canciones reproducidas recientemente.'}), 500
 
 
 @app.route('/spotify/currently_playing', methods=['GET'])

@@ -2,11 +2,14 @@ from functools import wraps
 from flask import current_app, jsonify, request, g
 from flask_jwt_extended import get_jwt_identity
 from marshmallow import ValidationError
+import threading
 import time
 
 VALID_ENTITY_TYPES = {"profile", "song", "album", "artist"}
-RATE_LIMIT_BUCKETS = {}
 RATE_LIMIT_WINDOW_SECONDS = 60
+_RATE_LIMIT_BUCKETS = {}
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_MAX_KEYS = 10000
 
 
 def json_error(message, status_code=400, *, code=None):
@@ -83,14 +86,19 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
 
             key = (fn.__name__, identifier)
             now = time.time()
-            bucket = [timestamp for timestamp in RATE_LIMIT_BUCKETS.get(key, []) if now - timestamp < window_seconds]
+            with _RATE_LIMIT_LOCK:
+                if len(_RATE_LIMIT_BUCKETS) > _RATE_LIMIT_MAX_KEYS:
+                    expired = [k for k, ts in _RATE_LIMIT_BUCKETS.items() if not ts or now - ts[-1] >= window_seconds]
+                    for k in expired:
+                        _RATE_LIMIT_BUCKETS.pop(k, None)
+                bucket = [ts for ts in _RATE_LIMIT_BUCKETS.get(key, []) if now - ts < window_seconds]
 
-            if len(bucket) >= limit:
-                RATE_LIMIT_BUCKETS[key] = bucket
-                return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
+                if len(bucket) >= limit:
+                    _RATE_LIMIT_BUCKETS[key] = bucket
+                    return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
 
-            bucket.append(now)
-            RATE_LIMIT_BUCKETS[key] = bucket
+                bucket.append(now)
+                _RATE_LIMIT_BUCKETS[key] = bucket
             return fn(*args, **kwargs)
         return wrapper
     return decorator

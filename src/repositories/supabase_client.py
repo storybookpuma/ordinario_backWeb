@@ -18,6 +18,7 @@ ALLOWED_TABLES = {
     "spotify_import_batches",
     "spotify_profiles",
     "spotify_sync_snapshots",
+    "subscription_events",
     "taste_profiles",
     "user_blocks",
     "user_notification_counters",

@@ -6,6 +6,7 @@ import logging
 import spotipy
 
 from ..spotify_integration import get_valid_spotify_token
+from ..services.entitlements import is_plus_user
 from ..utils.api import get_int_arg, internal_error, rate_limit
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
@@ -31,7 +32,7 @@ def _invalidate_premium_caches(user_id):
 
 
 def _is_plus_user(user):
-    return (user or {}).get("plan") == "plus"
+    return is_plus_user(user)
 
 
 def _require_plus_user(user):

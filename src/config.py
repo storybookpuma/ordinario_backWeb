@@ -31,3 +31,11 @@ class Config:
     SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
     TOKEN_ENCRYPTION_KEY = os.getenv("TOKEN_ENCRYPTION_KEY")
     REDIS_URL = os.getenv("REDIS_URL")
+    REVENUECAT_WEBHOOK_AUTH_KEY = os.getenv("REVENUECAT_WEBHOOK_AUTH_KEY")
+    REVENUECAT_API_KEY = os.getenv("REVENUECAT_API_KEY")
+    REVENUECAT_PROJECT_ID = os.getenv("REVENUECAT_PROJECT_ID")
+    ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
+
+
+if Config.IS_PRODUCTION and not Config.REDIS_URL:
+    raise RuntimeError("REDIS_URL is required in production for distributed rate limiting and caching.")
