@@ -68,6 +68,17 @@ class FakeUsersRepository:
     def find_by_id(self, user_id):
         return next((user for user in self.users.values() if user["_id"] == user_id), None)
 
+    def find_by_identity(self, identity):
+        if "@" in str(identity):
+            return self.find_by_email(identity)
+        return self.find_by_id(identity)
+
+    def find_basic_by_identity(self, identity):
+        return self.find_by_identity(identity)
+
+    def find_session_by_identity(self, identity):
+        return self.find_by_identity(identity)
+
 
 class FakeSpotify:
     def __init__(self, *_args, **_kwargs):

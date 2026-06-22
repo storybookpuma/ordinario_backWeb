@@ -25,9 +25,9 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", None) or repos.users.find_by_email
-    return finder(email)
+def _find_basic_user(repos, identity):
+    finder = getattr(repos.users, "find_basic_by_identity", None) or getattr(repos.users, "find_basic_by_email", None) or repos.users.find_by_email
+    return finder(identity)
 
 
 def _resolve_entity_read(entity_type, entity_id):

@@ -189,7 +189,7 @@ def _serialize_sync_job(job):
     return payload
 
 
-def _enqueue_spotify_sync(user, user_email, force=False):
+def _enqueue_spotify_sync(user, user_identity, force=False):
     queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
     if not queue:
         return None
@@ -205,23 +205,23 @@ def _enqueue_spotify_sync(user, user_email, force=False):
     job = enqueue_job(
         queue,
         "src.jobs.spotify_sync.run_spotify_sync_job",
-        user_email,
+        user_identity,
         force,
         ttl=900,
         job_timeout=900,
         result_ttl=3600,
         failure_ttl=86400,
         retry_intervals=[60, 180, 600],
-        meta={"user_id": user_id, "user_email": user_email},
+        meta={"user_id": user_id, "user_identity": user_identity},
     )
     if cache:
         cache.set(_sync_lock_key(user_id), job.id, ttl=900)
     return job
 
 
-def perform_spotify_sync(repos, user_email, cache=None, force=False):
+def perform_spotify_sync(repos, user_identity, cache=None, force=False):
     snapshot_id = None
-    user = repos.users.find_by_email(user_email)
+    user = repos.users.find_by_identity(user_identity)
     if not user:
         raise ValueError("Usuario no encontrado.")
 
@@ -321,8 +321,8 @@ def perform_spotify_sync(repos, user_email, cache=None, force=False):
 def spotify_sync():
     try:
         repos = _get_repos()
-        user_email = get_jwt_identity()
-        user = repos.users.find_by_email(user_email)
+        user_identity = get_jwt_identity()
+        user = repos.users.find_by_identity(user_identity)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -336,15 +336,15 @@ def spotify_sync():
                 "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
             }), 200
 
-        access_token = get_valid_spotify_token(user_email, repos.users)
+        access_token = get_valid_spotify_token(user_identity, repos.users)
         if not access_token:
             return jsonify({"message": "Por favor, reconecta Spotify."}), 401
 
-        job = _enqueue_spotify_sync(user, user_email, force=force)
+        job = _enqueue_spotify_sync(user, user_identity, force=force)
         if job:
             return jsonify({"message": "Spotify sync queued.", "queued": True, **_serialize_sync_job(job)}), 202
 
-        result = perform_spotify_sync(repos, user_email, cache=current_app.extensions.get("cache"), force=force)
+        result = perform_spotify_sync(repos, user_identity, cache=current_app.extensions.get("cache"), force=force)
         return jsonify(result), 200
 
     except spotipy.exceptions.SpotifyException as error:
@@ -364,7 +364,7 @@ def spotify_sync():
 @rate_limit(60)
 def spotify_sync_status(job_id):
     repos = _get_repos()
-    user = repos.users.find_by_email(get_jwt_identity())
+    user = repos.users.find_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -382,7 +382,7 @@ def spotify_sync_status(job_id):
 @rate_limit(60)
 def spotify_import_status(job_id):
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -404,7 +404,7 @@ def spotify_import_status(job_id):
 @rate_limit(4)
 def spotify_import():
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -467,7 +467,7 @@ def spotify_import():
 @rate_limit(60)
 def premium_listening_dashboard():
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -522,7 +522,7 @@ def premium_listening_dashboard():
 @rate_limit(60)
 def premium_taste_profile():
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -558,7 +558,7 @@ def premium_taste_profile():
 @rate_limit(10)
 def premium_taste_profile_recompute():
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     plus_error = _require_plus_user(user)
@@ -575,7 +575,7 @@ def premium_taste_profile_recompute():
 def taste_wall():
     started = now_ms()
     repos = _get_repos()
-    user = repos.users.find_basic_by_email(get_jwt_identity())
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 

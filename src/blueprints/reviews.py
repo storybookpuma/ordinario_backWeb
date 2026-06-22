@@ -53,7 +53,7 @@ def create_review():
         language = get_string_field(data, "language", required=False, max_length=12)
 
         repos = _get_repos()
-        user = repos.users.find_by_email(get_jwt_identity())
+        user = repos.users.find_by_identity(get_jwt_identity())
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 

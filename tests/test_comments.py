@@ -176,6 +176,14 @@ class FakeUsersRepository:
     def find_by_email(self, email):
         return self.find_basic_by_email(email)
 
+    def find_basic_by_identity(self, identity):
+        if "@" in str(identity):
+            return self.find_basic_by_email(identity)
+        return self.users.get(str(identity))
+
+    def find_by_identity(self, identity):
+        return self.find_basic_by_identity(identity)
+
     def get_profile_entity_id(self, user_id):
         return str(user_id) if str(user_id) in self.users else None
 

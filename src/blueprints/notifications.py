@@ -13,9 +13,9 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
-    return finder(email)
+def _find_basic_user(repos, identity):
+    finder = getattr(repos.users, "find_basic_by_identity", None) or getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    return finder(identity)
 
 
 @bp.route("/notifications", methods=["GET"])

@@ -87,6 +87,14 @@ class FakeUsersRepository:
     def find_by_email(self, email):
         return next((user for user in self.users.values() if user["email"] == email), None)
 
+    def find_by_identity(self, identity):
+        if "@" in str(identity):
+            return self.find_by_email(identity)
+        return self.find_by_id(identity)
+
+    def find_basic_by_identity(self, identity):
+        return self.find_by_identity(identity)
+
     def update_by_id(self, user_id, update):
         self.users[str(user_id)].update(update["$set"])
         return [self.users[str(user_id)]]

@@ -41,28 +41,28 @@ def _spotify_app_token():
 
 
 def _session_user(repos):
-    email = get_jwt_identity()
+    identity = get_jwt_identity()
     cache = _cache()
-    cache_key = f"session_user:{email}"
+    cache_key = f"session_user:{identity}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         return cached
-    finder = getattr(repos.users, "find_session_by_email", repos.users.find_by_email)
-    user = finder(email)
+    finder = getattr(repos.users, "find_session_by_identity", None) or getattr(repos.users, "find_session_by_email", repos.users.find_by_email)
+    user = finder(identity)
     if user and cache:
         cache.set(cache_key, user, ttl=60)
     return user
 
 
 def _basic_user(repos):
-    email = get_jwt_identity()
+    identity = get_jwt_identity()
     cache = _cache()
-    cache_key = f"basic_user:{email}"
+    cache_key = f"basic_user:{identity}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         return cached
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
-    user = finder(email)
+    finder = getattr(repos.users, "find_basic_by_identity", None) or getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
+    user = finder(identity)
     if user and cache:
         cache.set(cache_key, user, ttl=60)
     return user
@@ -1194,11 +1194,11 @@ def mobile_home():
         log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=True, source=cached.get("source"))
         return jsonify(cached), 200
 
-    email = get_jwt_identity()
+    identity = get_jwt_identity()
     try:
         seed = _home_seed(user["_id"])
         personal_overlay = _build_personal_home_overlay(repos, user, seed)
-        access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
+        access_token = get_valid_spotify_token(identity, repos.users) or _spotify_app_token()
         # Attempt hybrid: Spotify live for fresh data, DB fallback for resilience
         spotify_payload, spotify_ok = _try_spotify_home(access_token, seed=seed)
 
@@ -1265,8 +1265,8 @@ def mobile_entity(entity_type, entity_id):
     public_cache_key = f"mobile:entity_public:{MOBILE_CACHE_VERSION}:{entity_type}:{entity_id}"
 
     try:
-        email = get_jwt_identity()
-        access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
+        identity = get_jwt_identity()
+        access_token = get_valid_spotify_token(identity, repos.users) or _spotify_app_token()
         public_payload = cache.get(public_cache_key) if cache else None
         public_cache_hit = public_payload is not None
         if public_payload is None:
@@ -1310,8 +1310,8 @@ def mobile_artist_releases(artist_id):
         return jsonify(cached), 200
 
     try:
-        email = get_jwt_identity()
-        access_token = get_valid_spotify_token(email, repos.users) or _spotify_app_token()
+        identity = get_jwt_identity()
+        access_token = get_valid_spotify_token(identity, repos.users) or _spotify_app_token()
         payload = _artist_release_page_from_db(repos, artist_id, release_type=release_type, limit=limit, offset=offset)
         if payload["releases"]:
             _enqueue_artist_release_refresh(artist_id)

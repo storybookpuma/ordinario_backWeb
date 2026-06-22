@@ -25,8 +25,8 @@ def _cache():
 
 
 def _current_user():
-    email = get_jwt_identity()
-    return _repos().users.find_by_email(email)
+    identity = get_jwt_identity()
+    return _repos().users.find_by_identity(identity)
 
 
 def _utc_from_ms(value):

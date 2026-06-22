@@ -6,6 +6,10 @@ class SupabaseUsersRepository:
     def __init__(self, client):
         self.client = client
 
+    @staticmethod
+    def _is_email(identity):
+        return "@" in str(identity)
+
     def find_by_email(self, email):
         return self._to_app_user(self.client.select_one(self.table, email=email))
 
@@ -19,6 +23,32 @@ class SupabaseUsersRepository:
         session_user = self._to_basic_user(user)
         session_user["following"] = self._following_for_user(user["id"])
         return session_user
+
+    def find_basic_by_id(self, user_id):
+        return self._to_basic_user(self.client.select_one(self.table, id=str(user_id)))
+
+    def find_session_by_id(self, user_id):
+        user = self.client.select_one(self.table, id=str(user_id))
+        if not user:
+            return None
+        session_user = self._to_basic_user(user)
+        session_user["following"] = self._following_for_user(user["id"])
+        return session_user
+
+    def find_by_identity(self, identity):
+        if self._is_email(identity):
+            return self.find_by_email(identity)
+        return self.find_by_id(identity)
+
+    def find_basic_by_identity(self, identity):
+        if self._is_email(identity):
+            return self.find_basic_by_email(identity)
+        return self.find_basic_by_id(identity)
+
+    def find_session_by_identity(self, identity):
+        if self._is_email(identity):
+            return self.find_session_by_email(identity)
+        return self.find_session_by_id(identity)
 
     def find_by_username(self, username):
         return self._to_app_user(self.client.select_one(self.table, username=username))

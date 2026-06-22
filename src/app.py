@@ -109,8 +109,8 @@ def build_frontend_redirect_url(return_url, params):
     return f"{base_url}{separator}{urlencode(params)}"
 
 
-def create_session_token(email):
-    return create_access_token(identity=email, expires_delta=timedelta(days=7))
+def create_session_token(user_id):
+    return create_access_token(identity=str(user_id), expires_delta=timedelta(days=7))
 
 
 def validate_password_strength(password):
@@ -250,26 +250,24 @@ def resolve_profile_entity_id(entity_id):
 
 
 def get_current_session_user():
-    email = get_jwt_identity()
-    cache_key = f"session_user:{email}"
+    identity = get_jwt_identity()
+    cache_key = f"session_user:{identity}"
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
         return cached
-    find_user = getattr(users_repository, "find_session_by_email", users_repository.find_by_email)
-    user = find_user(email)
+    user = users_repository.find_session_by_identity(identity)
     if user:
         app.extensions["cache"].set(cache_key, user, ttl=60)
     return user
 
 
 def get_current_basic_user():
-    email = get_jwt_identity()
-    cache_key = f"basic_user:{email}"
+    identity = get_jwt_identity()
+    cache_key = f"basic_user:{identity}"
     cached = app.extensions["cache"].get(cache_key)
     if cached is not None:
         return cached
-    find_user = getattr(users_repository, "find_basic_by_email", users_repository.find_by_email)
-    user = find_user(email)
+    user = users_repository.find_basic_by_identity(identity)
     if user:
         app.extensions["cache"].set(cache_key, user, ttl=60)
     return user
@@ -420,7 +418,7 @@ def register():
         user['_id'] = created_user.inserted_id
 
     # Crear el token JWT
-    access_token = create_session_token(email)
+    access_token = create_session_token(user['_id'])
     user_data = serialize_current_user(user)
 
     # Redirigir al flujo de autenticación de Spotify
@@ -443,7 +441,7 @@ def login():
             return jsonify({'message': 'Correo o contraseña incorrectos'}), 401
 
         # Crear un token JWT persistente para evitar pedir login en cada reinicio de app.
-        jwt_token = create_session_token(email)
+        jwt_token = create_session_token(user['_id'])
 
         # Devolver el token JWT y los datos del usuario
         user_data = serialize_current_user(user)
@@ -533,7 +531,7 @@ def exchange_spotify_auth_code():
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
-        token = create_session_token(email)
+        token = create_session_token(user['_id'])
         return jsonify({"jwt": token, "user": serialize_current_user(user)}), 200
     except ValidationError:
         raise
@@ -563,7 +561,7 @@ def update_profile_picture():
         return jsonify({'message': 'No se seleccionó ningún archivo'}), 400
     if file and allowed_file(file.filename):
         extension = file.filename.rsplit('.', 1)[1].lower()
-        user_email = get_jwt_identity()
+        user_identity = get_jwt_identity()
         filename = f"user_{uuid.uuid4().hex}.{extension}"
 
         supabase = app.extensions.get("supabase")
@@ -587,7 +585,7 @@ def update_profile_picture():
             logger.exception("Error al subir imagen a Supabase Storage")
             return internal_error("Error al subir la imagen.")
 
-        user = users_repository.find_by_email(user_email)
+        user = users_repository.find_by_identity(user_identity)
         if user:
             old_picture_url = user.get('profile_picture')
             if old_picture_url and BUCKET_PROFILE_PICTURES in old_picture_url:
@@ -600,11 +598,11 @@ def update_profile_picture():
                 except Exception:
                     logger.exception("Error al eliminar imagen anterior de Storage")
 
-            users_repository.update_by_email(
-                user_email,
+            users_repository.update_by_id(
+                user.get("_id") or user.get("id"),
                 {'$set': {'profile_picture': public_url}}
             )
-            invalidate_user_cache(user_email, user.get("_id") or user.get("id"))
+            invalidate_user_cache(user.get("email"), user.get("_id") or user.get("id"))
             return jsonify({'profile_picture': public_url}), 200
         else:
             return jsonify({'message': 'Usuario no encontrado'}), 404
@@ -621,14 +619,14 @@ def update_username():
     existing_user = users_repository.find_by_username(new_username)
     if existing_user:
         return jsonify({'message': 'El nombre de usuario ya está en uso'}), 400
-    user_email = get_jwt_identity()
-    user = users_repository.find_by_email(user_email)
+    user_identity = get_jwt_identity()
+    user = users_repository.find_by_identity(user_identity)
     if user:
-        users_repository.update_by_email(
-            user_email,
+        users_repository.update_by_id(
+            user.get("_id") or user.get("id"),
             {'$set': {'username': new_username}}
         )
-        invalidate_user_cache(user_email, user.get("_id") or user.get("id"))
+        invalidate_user_cache(user.get("email"), user.get("_id") or user.get("id"))
         return jsonify({'username': new_username}), 200
     else:
         return jsonify({'message': 'Usuario no encontrado'}), 404
@@ -638,20 +636,21 @@ def update_username():
 @jwt_required()
 @rate_limit(10)
 def unlink_spotify():
-    user_email = get_jwt_identity()
-    user = users_repository.find_by_email(user_email)
+    user_identity = get_jwt_identity()
+    user = users_repository.find_by_identity(user_identity)
     if not user:
         return jsonify({'message': 'Usuario no encontrado'}), 404
 
-    users_repository.update_by_email(
-        user_email,
+    user_id = user.get("_id") or user.get("id")
+    users_repository.update_by_id(
+        user_id,
         {'$set': {
             'spotify_access_token': None,
             'spotify_refresh_token': None,
             'spotify_token_expires_at': None,
         }}
     )
-    updated_user = users_repository.find_by_email(user_email) or user
+    updated_user = users_repository.find_by_id(user_id) or user
     return jsonify({'message': 'Spotify desvinculado.', 'user': serialize_current_user(updated_user)}), 200
 
 
@@ -1113,7 +1112,7 @@ def profile_compatibility():
         return jsonify({"message": "Se requiere profile_id"}), 400
 
     try:
-        current_user = users_repository.find_by_email(get_jwt_identity())
+        current_user = users_repository.find_by_identity(get_jwt_identity())
         target_user = users_repository.find_by_id(profile_id)
         if not current_user or not target_user:
             return jsonify({"message": "Perfil no encontrado"}), 404
