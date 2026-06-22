@@ -253,10 +253,10 @@ class SupabaseUsersRepository:
         return [row["following_id"] for row in rows]
 
     def _update_to_payload(self, update):
-        if "$set" not in update:
-            raise NotImplementedError("Only $set updates are supported by SupabaseUsersRepository.")
-
-        payload = dict(update["$set"])
+        if "$set" in update:
+            payload = dict(update["$set"])
+        else:
+            payload = dict(update)
         if "password" in payload:
             payload["password_hash"] = payload.pop("password")
         return payload

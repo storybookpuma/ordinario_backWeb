@@ -377,6 +377,28 @@ def spotify_sync_status(job_id):
     return jsonify(payload), 200
 
 
+@bp.route("/spotify/import/status/<job_id>", methods=["GET"])
+@jwt_required()
+@rate_limit(60)
+def spotify_import_status(job_id):
+    repos = _get_repos()
+    user = repos.users.find_basic_by_email(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    job = fetch_job(current_app.config.get("REDIS_URL"), job_id)
+    if not job:
+        return jsonify({"message": "Import job not found."}), 404
+
+    status = "finished" if job.is_finished else "failed" if job.is_failed else "queued" if job.is_queued else "started"
+    payload = {"jobId": job.id, "status": status, "userId": user["_id"]}
+    if job.is_finished and job.result:
+        payload.update(job.result)
+    elif job.is_failed and job.exc_info:
+        payload["message"] = "Error al importar tu historial de Spotify."
+    return jsonify(payload), 200
+
+
 @bp.route("/spotify/import", methods=["POST"])
 @jwt_required()
 @rate_limit(4)
@@ -395,11 +417,35 @@ def spotify_import():
 
     try:
         mode = request.args.get("mode", "replace")
+        file_bytes = upload.read()
+
+        redis_url = current_app.config.get("REDIS_URL")
+        queue = create_queue(redis_url, name="spotify") if redis_url else None
+
+        if queue:
+            from ..jobs.spotify_import import run_spotify_import_job
+
+            job = enqueue_job(
+                queue,
+                run_spotify_import_job,
+                str(user["_id"]),
+                upload.filename,
+                file_bytes,
+                mode,
+                job_id=None,
+                ttl=900,
+                result_ttl=3600,
+                failure_ttl=86400,
+                retry_intervals=[60],
+            )
+            if job:
+                return jsonify({"message": "Importación en proceso.", "jobId": job.id}), 202
+
         result = import_spotify_history(
             repos,
             user["_id"],
             filename=upload.filename,
-            file_bytes=upload.read(),
+            file_bytes=file_bytes,
             content_type=upload.content_type,
             mode=mode,
         )

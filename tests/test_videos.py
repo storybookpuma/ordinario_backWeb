@@ -41,12 +41,17 @@ class VideosTests(unittest.TestCase):
     def setUp(self):
         self.client = self.app_module.app.test_client()
         self.app_module.app.extensions["cache"].clear()
+        with self.app_module.app.app_context():
+            self.token = self.app_module.create_access_token(identity="viewer@example.com")
+
+    def auth_headers(self):
+        return {"Authorization": f"Bearer {self.token}"}
 
     def test_videos_returns_empty_without_youtube_key(self):
         original_key = self.app_module.YOUTUBE_API_KEY
         self.app_module.YOUTUBE_API_KEY = None
         try:
-            response = self.client.get("/videos")
+            response = self.client.get("/videos", headers=self.auth_headers())
         finally:
             self.app_module.YOUTUBE_API_KEY = original_key
 
@@ -59,7 +64,7 @@ class VideosTests(unittest.TestCase):
         self.app_module.YOUTUBE_API_KEY = "youtube-key"
         self.app_module.requests.get = lambda *_args, **_kwargs: FakeResponse()
         try:
-            response = self.client.get("/videos")
+            response = self.client.get("/videos", headers=self.auth_headers())
         finally:
             self.app_module.YOUTUBE_API_KEY = original_key
             self.app_module.requests.get = original_get
@@ -69,6 +74,10 @@ class VideosTests(unittest.TestCase):
         self.assertEqual(payload["videos"][0]["title"], "SongBox Session")
         self.assertEqual(payload["videos"][0]["artist"], "SongBox")
         self.assertEqual(payload["videos"][0]["url"], "https://www.youtube.com/watch?v=video-1")
+
+    def test_videos_rejects_unauthenticated(self):
+        response = self.client.get("/videos")
+        self.assertEqual(response.status_code, 401)
 
 
 if __name__ == "__main__":

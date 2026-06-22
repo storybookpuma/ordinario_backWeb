@@ -1,6 +1,7 @@
-import time
+import json
 import logging
-import pickle
+import time
+from datetime import datetime, date
 
 try:
     import redis
@@ -8,6 +9,12 @@ except ImportError:  # pragma: no cover - optional production dependency
     redis = None
 
 logger = logging.getLogger(__name__)
+
+
+def _json_default(obj):
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 class TimedCache:
@@ -71,10 +78,10 @@ class RedisCache:
         value = self.client.get(self._key(key))
         if value is None:
             return None
-        return pickle.loads(value)
+        return json.loads(value)
 
     def set(self, key, value, ttl=None):
-        self.client.setex(self._key(key), ttl or self.default_ttl, pickle.dumps(value))
+        self.client.setex(self._key(key), ttl or self.default_ttl, json.dumps(value, default=_json_default).encode("utf-8"))
 
     def delete(self, key):
         self.client.delete(self._key(key))
@@ -106,7 +113,7 @@ def create_cache(redis_url=None, default_ttl=300):
 
 
 def invalidate_user_home_caches(cache, user_id):
-    """Drop per-user home payloads (legacy /home/feed and /mobile/home)."""
+    """Drop per-user home payloads (/mobile/home)."""
     if not cache or not user_id:
         return
     cache.delete(f"home:feed:{user_id}")

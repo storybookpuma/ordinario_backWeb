@@ -186,7 +186,7 @@ if app.config["CORS_ORIGINS"]:
 elif not app.config["IS_PRODUCTION"]:
     CORS(app)
 else:
-    logger.warning("CORS_ORIGINS is unset in production; CORS headers are disabled.")
+    raise RuntimeError("CORS_ORIGINS is required in production but was not provided.")
 
 
 @app.before_request
@@ -455,7 +455,7 @@ def login():
 
     except ValidationError as e:
         raise e
-    except Exception as e:
+    except Exception:
         logger.exception("Error en login")
         return internal_error("Error al iniciar sesión.")
 
@@ -669,7 +669,7 @@ def get_current_user():
 
         return jsonify({"user": user_data}), 200
 
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener usuario actual")
         return internal_error("Error al obtener el usuario.")
 
@@ -989,6 +989,7 @@ def social_suggestions():
 
 
 @app.route('/videos', methods=['GET'])
+@jwt_required()
 @rate_limit(60)
 def get_videos():
     cache_key = "videos:music"
@@ -1072,7 +1073,7 @@ def get_profile_details():
         }
         app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al cargar perfil")
         return internal_error("Error al cargar el perfil.")
 
@@ -1098,7 +1099,7 @@ def public_profile(username):
             "following": len(user.get("following", []) or []),
         }
         return jsonify(profile_data), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al cargar perfil público")
         return internal_error("Error al cargar el perfil público.")
 
@@ -1217,7 +1218,7 @@ def profile_compatibility():
             "sharedRatingsCount": len(shared_rating_keys),
             "closestRatings": closest_ratings[:5],
         }), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al calcular compatibilidad")
         return internal_error("Error al calcular compatibilidad musical.")
 
@@ -1267,7 +1268,7 @@ def spotify_currently_playing():
             }), 200
         logger.exception("Error de Spotify al obtener currently playing")
         return jsonify({'is_playing': False, 'item': None, 'requires_reconnect': False, 'message': 'Spotify no respondió.'}), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener currently playing")
         return jsonify({'is_playing': False, 'item': None, 'requires_reconnect': False, 'message': 'Error al obtener la canción actual.'}), 200
 
@@ -1342,7 +1343,7 @@ def top_rated_charts():
         app.extensions["cache"].set(cache_key, results, ttl=600)
         return jsonify({"entityType": entity_type, "items": results}), 200
 
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener charts")
         return internal_error("Error al obtener los charts.")
 
@@ -1492,7 +1493,7 @@ def monthly_wrapped():
 
         app.extensions["cache"].set(cache_key, wrapped, ttl=300)
         return jsonify(wrapped), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener monthly wrapped")
         return internal_error("Error al obtener tu resumen mensual.")
 
@@ -1590,7 +1591,7 @@ def user_badges():
 
         app.extensions["cache"].set(cache_key, badges, ttl=300)
         return jsonify({"badges": badges}), 200
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener badges")
         return internal_error("Error al obtener tus badges.")
 
@@ -1661,7 +1662,7 @@ def activity_feed():
         log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=False, scope=scope, count=len(activities), has_more=has_more)
         return jsonify(payload), 200
 
-    except Exception as e:
+    except Exception:
         logger.exception("Error al obtener activity feed")
         return internal_error("Error al obtener el feed de actividad.")
 
