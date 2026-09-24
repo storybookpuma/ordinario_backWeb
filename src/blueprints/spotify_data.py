@@ -8,6 +8,7 @@ import spotipy
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
 from ..utils.api import get_int_arg, internal_error, rate_limit
+from ..utils.cache import invalidate_user_profile_caches
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
@@ -28,7 +29,7 @@ def _invalidate_premium_caches(user_id):
     cache.delete(f"premium_dashboard:{user_id}")
     cache.delete(f"premium_taste_profile:{user_id}")
     cache.delete_prefix(f"mobile:premium:v9:{user_id}:")
-    cache.delete_prefix(f"mobile:profile:v3:{user_id}")
+    invalidate_user_profile_caches(cache, user_id)
 
 
 def _is_plus_user(user):
@@ -234,7 +235,7 @@ def perform_spotify_sync(repos, user_identity, cache=None, force=False):
             "nextSpotifySyncAt": next_sync.isoformat() if next_sync else None,
         }
 
-    access_token = get_valid_spotify_token(user_email, repos.users)
+    access_token = get_valid_spotify_token(user_identity, repos.users)
     if not access_token:
         raise PermissionError("Por favor, reconecta Spotify.")
 
@@ -387,8 +388,11 @@ def spotify_import_status(job_id):
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     job = fetch_job(current_app.config.get("REDIS_URL"), job_id)
-    if not job:
+    if not job or job.func_name != "src.jobs.spotify_import.run_spotify_import_job":
         return jsonify({"message": "Import job not found."}), 404
+
+    if str((job.meta or {}).get("user_id")) != str(user["_id"]):
+        return jsonify({"message": "No autorizado."}), 403
 
     status = "finished" if job.is_finished else "failed" if job.is_failed else "queued" if job.is_queued else "started"
     payload = {"jobId": job.id, "status": status, "userId": user["_id"]}
@@ -437,6 +441,7 @@ def spotify_import():
                 result_ttl=3600,
                 failure_ttl=86400,
                 retry_intervals=[60],
+                meta={"user_id": str(user["_id"])},
             )
             if job:
                 return jsonify({"message": "Importación en proceso.", "jobId": job.id}), 202

@@ -15,11 +15,6 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
-    return finder(email)
-
-
 def _favorites_cache_key(user_id):
     return f"favorites:{user_id}"
 
@@ -93,8 +88,7 @@ def add_favorite():
         artist = get_string_field(data, "artist", required=False, max_length=200)
 
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        user = _find_basic_user(repos, current_user_email)
+        user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -108,7 +102,7 @@ def add_favorite():
             "image": image,
             "artist": artist,
         }
-        repos.favorites.add_for_email(current_user_email, new_favorite)
+        repos.favorites.add_for_user(user["_id"], new_favorite)
         _record_favorite_signal(repos, user["_id"], new_favorite)
         _invalidate_profile_caches(user["_id"])
         _enqueue_taste_profile_recompute(user)
@@ -130,12 +124,12 @@ def remove_favorite():
         entity_id = get_string_field(data, "entityId", max_length=120)
 
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        user = _find_basic_user(repos, current_user_email)
-        repos.favorites.remove_for_email(current_user_email, entity_id)
-        if user:
-            _invalidate_profile_caches(user["_id"])
-            _enqueue_taste_profile_recompute(user)
+        user = repos.users.find_basic_by_identity(get_jwt_identity())
+        if not user:
+            return jsonify({"message": "Usuario no encontrado."}), 404
+        repos.favorites.remove_for_user(user["_id"], entity_id)
+        _invalidate_profile_caches(user["_id"])
+        _enqueue_taste_profile_recompute(user)
         return jsonify({"message": "Favorito eliminado exitosamente."}), 200
 
     except ValidationError:
@@ -149,8 +143,7 @@ def remove_favorite():
 @jwt_required()
 def get_favorites():
     repos = _get_repos()
-    current_user_email = get_jwt_identity()
-    user = _find_basic_user(repos, current_user_email)
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 

@@ -110,7 +110,7 @@ def list_reviews():
 @rate_limit(80)
 def list_profile_reviews():
     repos = _get_repos()
-    user = repos.users.find_by_email(get_jwt_identity())
+    user = repos.users.find_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 

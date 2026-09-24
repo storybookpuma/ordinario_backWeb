@@ -32,8 +32,7 @@ def create_spotify_oauth(user_email, redirect_uri=None):
 
 def get_valid_spotify_token(user_identity, users_repository):
     try:
-        find_user = getattr(users_repository, "find_basic_by_identity", None) or getattr(users_repository, "find_basic_by_email", users_repository.find_by_email)
-        user = find_user(user_identity)
+        user = users_repository.find_basic_by_identity(user_identity)
         if not user:
             logger.error("Spotify user not found in database.")
             return None
@@ -50,20 +49,20 @@ def get_valid_spotify_token(user_identity, users_repository):
 
         if not token_info['expires_at'] or token_info['expires_at'] - int(time.time()) < 60:
             logger.info("Attempting to refresh Spotify token.")
-            sp_oauth = create_spotify_oauth(user_email)
+            sp_oauth = create_spotify_oauth(user['email'])
             try:
-                token_info = sp_oauth.refresh_access_token(token_info['refresh_token'])
-                users_repository.update_by_email(
-                    user_email,
-                    {'$set': {
-                        'spotify_access_token': encrypt_token(current_app, token_info['access_token']),
-                        'spotify_refresh_token': encrypt_token(current_app, token_info.get('refresh_token', token_info['refresh_token'])),
-                        'spotify_token_expires_at': token_info['expires_at']
-                    }}
-                )
+                if not token_info['refresh_token']:
+                    return None
+                refreshed = sp_oauth.refresh_access_token(token_info['refresh_token'])
+                users_repository.update_by_id(user['_id'], {
+                    'spotify_access_token': encrypt_token(current_app, refreshed['access_token']),
+                    'spotify_refresh_token': encrypt_token(current_app, refreshed.get('refresh_token') or token_info['refresh_token']),
+                    'spotify_token_expires_at': refreshed['expires_at'],
+                })
                 logger.info("Spotify token refreshed.")
-            except Exception as e:
-                logger.error("Error refreshing Spotify token.")
+                return refreshed['access_token']
+            except Exception:
+                logger.exception("Error refreshing Spotify token.")
                 return None
 
         return token_info['access_token']

@@ -15,15 +15,9 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
-    return finder(email)
-
-
 def _invalidate_rating_cache(entity_type, entity_id, user_id=None):
     cache = current_app.extensions.get("cache")
     if cache:
-        cache.delete(f"details:{entity_type}:{entity_id}")
         if user_id:
             cache.delete(f"entity_state:{user_id}:{entity_type}:{entity_id}")
         cache.delete_prefix(f"mobile:entity_public:")
@@ -110,8 +104,7 @@ def rate_entity():
         logger.info("rate_entity request received")
 
         repos = _get_repos()
-        user_email = get_jwt_identity()
-        user = _find_basic_user(repos, user_email)
+        user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             logger.warning("User not found while rating entity")
             return jsonify({"message": "Usuario no encontrado."}), 404
@@ -152,8 +145,7 @@ def update_rate_entity():
         entity_type, entity_id, rating, name, image, artist = _validate_rating_payload(data)
 
         repos = _get_repos()
-        user_email = get_jwt_identity()
-        user = _find_basic_user(repos, user_email)
+        user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -195,8 +187,7 @@ def delete_rate_entity():
             return jsonify({"message": "Tipo de entidad inválido."}), 400
 
         repos = _get_repos()
-        user_email = get_jwt_identity()
-        user = _find_basic_user(repos, user_email)
+        user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -242,8 +233,7 @@ def get_user_rating():
         return jsonify({"message": "Tipo de entidad inválido."}), 400
 
     repos = _get_repos()
-    user_email = get_jwt_identity()
-    user = _find_basic_user(repos, user_email)
+    user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         logger.warning("User not found in get_user_rating request")
         return jsonify({"message": "Usuario no encontrado."}), 404

@@ -298,50 +298,9 @@ def invalidate_user_cache(email=None, user_id=None):
         cache.delete(f"session_user:{email}")
         cache.delete(f"basic_user:{email}")
     if user_id:
+        cache.delete(f"session_user:{user_id}")
+        cache.delete(f"basic_user:{user_id}")
         cache.delete(f"profile_details:{user_id}")
-
-
-def cache_music_entity(entity_type, spotify_id, name, image=None, artist=None, album=None, spotify_url=None, metadata=None):
-    try:
-        repositories.music_entities.upsert(
-            entity_type,
-            spotify_id,
-            name,
-            image=image,
-            artist=artist,
-            album=album,
-            spotify_url=spotify_url,
-            metadata=metadata or {},
-        )
-    except Exception:
-        logger.debug("Could not cache music entity", exc_info=True)
-
-
-def basic_music_entity(entity_type, spotify_id):
-    try:
-        entity = repositories.music_entities.find(entity_type, spotify_id)
-    except Exception:
-        return None
-    if not entity:
-        return None
-    metadata = entity.get("metadata") or {}
-    return {
-        "id": entity.get("spotify_id"),
-        "name": entity.get("name"),
-        "artists": [part.strip() for part in (entity.get("artist") or "").split(",") if part.strip()],
-        "artist_ids": metadata.get("artist_ids") or [],
-        "album": entity.get("album"),
-        "album_id": metadata.get("album_id"),
-        "cover_image": entity.get("image"),
-        "duration_ms": metadata.get("duration_ms"),
-        "popularity": metadata.get("popularity", 0),
-        "preview_url": metadata.get("preview_url"),
-        "url": entity.get("spotify_url"),
-        "release_date": metadata.get("release_date"),
-        "genres": metadata.get("genres", []),
-        "followers": metadata.get("followers", 0),
-        "tracks": metadata.get("tracks", []),
-    }
 
 
 # Registrar blueprints

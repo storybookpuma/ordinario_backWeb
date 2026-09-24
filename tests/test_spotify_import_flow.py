@@ -1,0 +1,176 @@
+import importlib
+import io
+import json
+import os
+import unittest
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
+os.environ.setdefault("SECRET_KEY", "test-secret")
+os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
+os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+os.environ.setdefault("CREATE_DB_INDEXES", "false")
+
+
+def history_zip(entries):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return data.getvalue()
+
+
+def valid_play():
+    return json.dumps([{
+        "spotify_track_uri": "spotify:track:song-1",
+        "master_metadata_track_name": "A Song",
+        "ts": "2025-01-01T00:00:00Z",
+        "ms_played": 1000,
+    }]).encode()
+
+
+class ImportServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.repos = SimpleNamespace(
+            music_signals=MagicMock(), music_entities=MagicMock(),
+            spotify_import_batches=MagicMock(),
+        )
+        self.repos.spotify_import_batches.create.return_value = {"id": "batch-1"}
+
+    def test_valid_replace_publishes_batch_without_preemptive_delete(self):
+        from src.services.spotify_import import import_spotify_history
+
+        result = import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play())
+        self.assertEqual(result["processed"], 1)
+        self.repos.music_signals.insert_many.assert_called_once()
+        self.repos.spotify_import_batches.finish_import.assert_called_once()
+        self.assertEqual(self.repos.spotify_import_batches.finish_import.call_args.kwargs, {"replace": True})
+        self.repos.music_signals.delete_import_batch.assert_not_called()
+
+    def test_bad_json_after_staging_keeps_previous_history(self):
+        from src.services.spotify_import import import_spotify_history
+
+        data = history_zip([
+            ("Streaming_History_Audio_0.json", valid_play()),
+            ("Streaming_History_Audio_1.json", "not JSON"),
+        ])
+        with self.assertRaises(ValueError):
+            import_spotify_history(self.repos, "user-1", filename="history.zip", file_bytes=data)
+        self.repos.spotify_import_batches.finish_import.assert_not_called()
+        self.repos.music_signals.delete_import_batch.assert_called_once_with("user-1", "batch-1")
+        self.repos.spotify_import_batches.fail.assert_called_once()
+
+    def test_empty_replace_does_not_erase_previous_history(self):
+        from src.services.spotify_import import import_spotify_history
+
+        with self.assertRaisesRegex(ValueError, "historial anterior"):
+            import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=b"[]")
+        self.repos.spotify_import_batches.finish_import.assert_not_called()
+        self.repos.music_signals.delete_import_batch.assert_called_once()
+
+    def test_publication_timeout_does_not_delete_potentially_committed_history(self):
+        from src.services.spotify_import import import_spotify_history
+
+        self.repos.spotify_import_batches.finish_import.side_effect = RuntimeError("RPC unavailable")
+        with self.assertRaisesRegex(RuntimeError, "RPC unavailable"):
+            import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play())
+        self.repos.music_signals.delete_import_batch.assert_not_called()
+        self.repos.spotify_import_batches.fail.assert_not_called()
+
+    def test_merge_does_not_replace_previous_history(self):
+        from src.services.spotify_import import import_spotify_history
+
+        import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play(), mode="merge")
+        self.assertEqual(self.repos.spotify_import_batches.finish_import.call_args.kwargs, {"replace": False})
+
+    def test_invalid_mode_does_not_create_batch(self):
+        from src.services.spotify_import import import_spotify_history
+
+        with self.assertRaises(ValueError):
+            import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play(), mode="unknown")
+        self.repos.spotify_import_batches.create.assert_not_called()
+
+
+class ImportStatusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app_module = importlib.import_module("src.app")
+        cls.app_module.app.config["TESTING"] = True
+
+    def setUp(self):
+        from src.utils.cache import TimedCache
+
+        self.app = self.app_module.app
+        self.old_repos = self.app.extensions["repositories"]
+        self.old_cache = self.app.extensions["cache"]
+        self.old_redis_url = self.app.config.get("REDIS_URL")
+        users = SimpleNamespace(find_basic_by_identity=lambda _: {"_id": "user-1", "plan": "plus"})
+        self.app.extensions["repositories"] = SimpleNamespace(users=users)
+        self.app.extensions["cache"] = TimedCache()
+        self.app.config["REDIS_URL"] = "redis://example"
+        self.client = self.app.test_client()
+        with self.app.app_context():
+            token = self.app_module.create_access_token(identity="user-1")
+        self.headers = {"Authorization": f"Bearer {token}"}
+
+    def tearDown(self):
+        self.app.extensions["repositories"] = self.old_repos
+        self.app.extensions["cache"] = self.old_cache
+        self.app.config["REDIS_URL"] = self.old_redis_url
+
+    def test_other_users_job_is_rejected_before_result_is_read(self):
+        from src.blueprints import spotify_data
+
+        job = MagicMock()
+        job.func_name = "src.jobs.spotify_import.run_spotify_import_job"
+        job.meta = {"user_id": "user-2"}
+        with patch.object(spotify_data, "fetch_job", return_value=job):
+            response = self.client.get("/spotify/import/status/job-1", headers=self.headers)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("result", response.get_json())
+
+    def test_jobs_without_owner_or_wrong_type_are_not_exposed(self):
+        from src.blueprints import spotify_data
+
+        job = MagicMock()
+        job.func_name = "src.jobs.spotify_sync.run_spotify_sync_job"
+        job.meta = {"user_id": "user-1"}
+        with patch.object(spotify_data, "fetch_job", return_value=job):
+            self.assertEqual(self.client.get("/spotify/import/status/job-1", headers=self.headers).status_code, 404)
+        job.func_name = "src.jobs.spotify_import.run_spotify_import_job"
+        job.meta = {}
+        with patch.object(spotify_data, "fetch_job", return_value=job):
+            self.assertEqual(self.client.get("/spotify/import/status/job-1", headers=self.headers).status_code, 403)
+
+    def test_own_finished_job_returns_result(self):
+        from src.blueprints import spotify_data
+
+        job = MagicMock()
+        job.id = "job-1"
+        job.func_name = "src.jobs.spotify_import.run_spotify_import_job"
+        job.meta = {"user_id": "user-1"}
+        job.is_finished = True
+        job.result = {"processed": 10}
+        with patch.object(spotify_data, "fetch_job", return_value=job):
+            response = self.client.get("/spotify/import/status/job-1", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["processed"], 10)
+
+    def test_import_enqueue_attaches_owner_to_job(self):
+        from src.blueprints import spotify_data
+
+        with patch.object(spotify_data, "create_queue", return_value=MagicMock()), \
+                patch.object(spotify_data, "enqueue_job", return_value=SimpleNamespace(id="job-1")) as enqueue:
+            response = self.client.post(
+                "/spotify/import", headers=self.headers,
+                data={"file": (io.BytesIO(valid_play()), "history.json")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(enqueue.call_args.kwargs["meta"], {"user_id": "user-1"})
+
+
+if __name__ == "__main__":
+    unittest.main()

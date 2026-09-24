@@ -67,6 +67,8 @@ def iter_history_items(filename, file_bytes):
 
 
 def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type=None, mode="replace"):
+    if mode not in ("replace", "merge"):
+        raise ValueError("Modo de importación inválido.")
     if filename and filename.lower().endswith(".zip"):
         entries = safe_zip_json_entries(file_bytes)
         source_type = "spotify_extended_streaming_history_zip"
@@ -75,11 +77,6 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type
         source_type = "spotify_extended_streaming_history_json"
     else:
         raise ValueError("Sube un archivo .zip o .json de Spotify.")
-
-    if mode == "replace":
-        repos.music_signals.delete_imported_for_user(user_id)
-    elif mode != "merge":
-        raise ValueError("Modo de importación inválido.")
 
     batch = repos.spotify_import_batches.create(user_id, filename or "spotify-import", source_type)
     batch_id = batch.get("id") or batch.get("_id")
@@ -94,6 +91,7 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type
     platforms = Counter()
     signals = []
     entities = {}
+    publishing = False
 
     try:
         repos.spotify_import_batches.mark_processing(batch_id)
@@ -172,11 +170,24 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type
         if entities:
             repos.music_entities.upsert_many(list(entities.values()))
 
+        if mode == "replace" and processed == 0:
+            raise ValueError("El archivo no contiene reproducciones válidas; el historial anterior se conserva.")
         summary = build_import_summary(processed, skipped, total_ms, years, tracks, artists, albums, platforms)
-        repos.spotify_import_batches.complete(batch_id, processed, summary)
+        publishing = True
+        repos.spotify_import_batches.finish_import(user_id, batch_id, processed, summary, replace=mode == "replace")
         return {"batchId": batch_id, "processed": processed, "skipped": skipped, "summary": summary}
     except Exception as exc:
-        repos.spotify_import_batches.fail(batch_id, str(exc))
+        # An RPC timeout does not tell us whether Postgres committed. Never remove
+        # the new signals after attempting publication: doing so could erase the
+        # only valid history if the transaction actually succeeded.
+        if publishing:
+            raise
+        # Before publication it is safe to discard the staged rows.
+        try:
+            repos.music_signals.delete_import_batch(user_id, batch_id)
+            repos.spotify_import_batches.fail(batch_id, str(exc))
+        except Exception:
+            pass  # Preserve the original error; failed batches can be cleaned later.
         raise
 
 

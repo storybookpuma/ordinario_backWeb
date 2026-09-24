@@ -65,6 +65,10 @@ python -m unittest discover -s tests
 
 Versionadas en `supabase/migrations/`.
 
+Antes de desplegar cambios del backend, aplicar las migraciones pendientes en orden. En particular,
+`202609230001_finish_spotify_history_import.sql` debe estar aplicada antes de habilitar imports:
+la publicación y sustitución del historial se realizan en una transacción de Supabase.
+
 ## Deploy
 
 Render (`render.yaml`): servicio web (gunicorn) + worker (RQ). Health checks en `/healthz` y `/readyz`.

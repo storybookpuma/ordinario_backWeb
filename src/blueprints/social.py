@@ -19,8 +19,9 @@ def _invalidate_social_caches(email, user_id, target_id=None):
     cache = current_app.extensions.get("cache")
     if not cache:
         return
-    cache.delete(f"session_user:{email}")
-    cache.delete(f"basic_user:{email}")
+    for identity in (email, user_id):
+        cache.delete(f"session_user:{identity}")
+        cache.delete(f"basic_user:{identity}")
     cache.delete_prefix("activity:")
     invalidate_user_home_caches(cache, user_id)
     invalidate_user_profile_caches(cache, user_id)
@@ -31,19 +32,13 @@ def _invalidate_social_caches(email, user_id, target_id=None):
         cache.delete(f"profile_details:{target_id}")
 
 
-def _find_basic_user(repos, email):
-    finder = getattr(repos.users, "find_basic_by_email", repos.users.find_by_email)
-    return finder(email)
-
-
 @bp.route("/follow_user", methods=["POST"])
 @jwt_required()
 @rate_limit(60)
 def follow_user():
     try:
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        current_user = _find_basic_user(repos, current_user_email)
+        current_user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
@@ -67,7 +62,7 @@ def follow_user():
             entity_type="profile",
             entity_id=current_user_id,
         )
-        _invalidate_social_caches(current_user_email, current_user_id, target_user["_id"])
+        _invalidate_social_caches(current_user.get("email"), current_user_id, target_user["_id"])
 
         return jsonify({"message": "Usuario seguido exitosamente"}), 200
 
@@ -84,8 +79,7 @@ def follow_user():
 def unfollow_user():
     try:
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        current_user = _find_basic_user(repos, current_user_email)
+        current_user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
@@ -99,7 +93,7 @@ def unfollow_user():
         current_user_id = current_user["_id"]
         repos.users.pull_by_id(target_user["_id"], "followers", str(current_user_id))
         repos.users.pull_by_id(current_user_id, "following", str(target_user["_id"]))
-        _invalidate_social_caches(current_user_email, current_user_id, target_user["_id"])
+        _invalidate_social_caches(current_user.get("email"), current_user_id, target_user["_id"])
 
         return jsonify({"message": "Usuario dejado de seguir exitosamente"}), 200
 
@@ -116,8 +110,7 @@ def unfollow_user():
 def block_user():
     try:
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        current_user = _find_basic_user(repos, current_user_email)
+        current_user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
@@ -135,7 +128,7 @@ def block_user():
         repos.users.block_user(current_user_id, target_user_id)
         repos.users.pull_by_id(current_user_id, "following", str(target_user_id))
         repos.users.pull_by_id(target_user_id, "following", str(current_user_id))
-        _invalidate_social_caches(current_user_email, current_user_id, target_user_id)
+        _invalidate_social_caches(current_user.get("email"), current_user_id, target_user_id)
         return jsonify({"message": "Usuario bloqueado."}), 200
 
     except ValidationError:
@@ -151,15 +144,14 @@ def block_user():
 def unblock_user():
     try:
         repos = _get_repos()
-        current_user_email = get_jwt_identity()
-        current_user = _find_basic_user(repos, current_user_email)
+        current_user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not current_user:
             return jsonify({"message": "Usuario no encontrado"}), 404
 
         data = get_json_body()
         profile_id = get_string_field(data, "profile_id", max_length=120)
         repos.users.unblock_user(current_user["_id"], profile_id)
-        _invalidate_social_caches(current_user_email, current_user["_id"], profile_id)
+        _invalidate_social_caches(current_user.get("email"), current_user["_id"], profile_id)
         return jsonify({"message": "Usuario desbloqueado."}), 200
 
     except ValidationError:
@@ -173,8 +165,7 @@ def unblock_user():
 @jwt_required()
 def get_following_details():
     repos = _get_repos()
-    current_user_email = get_jwt_identity()
-    current_user = _find_basic_user(repos, current_user_email)
+    current_user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not current_user:
         return jsonify({"message": "Usuario no encontrado"}), 404
 

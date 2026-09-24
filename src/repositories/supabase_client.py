@@ -28,6 +28,7 @@ ALLOWED_TABLES = {
 ALLOWED_RPCS = {
     "activity_feed",
     "entity_comment_count",
+    "finish_spotify_history_import",
     "rating_summary",
     "top_rated_entities",
 }

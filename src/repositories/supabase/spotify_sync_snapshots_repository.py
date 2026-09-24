@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 
 class SupabaseSpotifySyncSnapshotsRepository:
     table = "spotify_sync_snapshots"
-    import_table = "spotify_import_batches"
 
     def __init__(self, client):
         self.client = client
@@ -30,14 +29,6 @@ class SupabaseSpotifySyncSnapshotsRepository:
             "finished_at": datetime.now(timezone.utc).isoformat(),
         })
 
-    def create_import_batch(self, user_id, file_name, source_type):
-        return self.client.insert_one(self.import_table, {
-            "user_id": str(user_id),
-            "file_name": file_name,
-            "source_type": source_type,
-            "status": "pending",
-        })
-
 
 class SupabaseSpotifyImportBatchesRepository:
     table = "spotify_import_batches"
@@ -56,13 +47,14 @@ class SupabaseSpotifyImportBatchesRepository:
     def mark_processing(self, batch_id):
         return self.client.update(self.table, {"id": str(batch_id)}, {"status": "processing"})
 
-    def complete(self, batch_id, processed_items, summary=None):
-        return self.client.update(self.table, {"id": str(batch_id)}, {
-            "status": "completed",
-            "processed_items": processed_items,
-            "total_items": processed_items,
-            "summary": summary or {},
-            "completed_at": datetime.now(timezone.utc).isoformat(),
+    def finish_import(self, user_id, batch_id, processed_items, summary, replace=False):
+        # A single Postgres transaction publishes the new batch and replaces old signals.
+        return self.client.rpc("finish_spotify_history_import", {
+            "p_user_id": str(user_id),
+            "p_batch_id": str(batch_id),
+            "p_processed": processed_items,
+            "p_summary": summary,
+            "p_replace": replace,
         })
 
     def fail(self, batch_id, error_message):

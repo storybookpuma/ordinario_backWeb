@@ -27,13 +27,9 @@ class SupabaseFavoritesRepository:
 
         return self.client.select_one(self.table, user_id=user["_id"], entity_id=entity_id) is not None
 
-    def add_for_email(self, email, favorite):
-        user = self.client.select_one("app_users", email=email)
-        if not user:
-            return None
-
+    def add_for_user(self, user_id, favorite):
         return self.client.insert_one(self.table, {
-            "user_id": user["id"],
+            "user_id": str(user_id),
             "entity_type": favorite["entityType"],
             "entity_id": favorite["entityId"],
             "name": favorite.get("name"),
@@ -41,12 +37,8 @@ class SupabaseFavoritesRepository:
             "artist": favorite.get("artist"),
         })
 
-    def remove_for_email(self, email, entity_id):
-        user = self.client.select_one("app_users", email=email)
-        if not user:
-            return None
-
-        return self.client.delete(self.table, user_id=user["id"], entity_id=entity_id)
+    def remove_for_user(self, user_id, entity_id):
+        return self.client.delete(self.table, user_id=str(user_id), entity_id=entity_id)
 
     def _to_app_favorite(self, favorite):
         return {
