@@ -63,12 +63,13 @@ class SupabaseUsersRepository:
     def search_profiles(self, query, limit, offset=0):
         users = self.client.select(
             self.table,
+            columns="id,username,profile_picture,plan",
             username_ilike=f"%{query}%",
             limit=limit,
             offset=offset,
             order="username.asc",
         )
-        return [self._to_app_user(user, include_social=False) for user in users]
+        return self._with_social_counts([self._to_app_user(user, include_social=False) for user in users])
 
     def create(self, user):
         payload = {
@@ -108,8 +109,17 @@ class SupabaseUsersRepository:
         ids = [str(user_id) for user_id in user_ids if user_id]
         if not ids:
             return []
-        rows = self.client.select(self.table, id_in=",".join(ids))
-        return [self._to_basic_user(user) for user in rows]
+        rows = self.client.select(self.table, id_in=",".join(ids), columns="id,username,profile_picture,plan")
+        return [self._to_public_user(user) for user in rows]
+
+    @staticmethod
+    def _to_public_user(user):
+        return {
+            "_id": user["id"], "id": user["id"],
+            "username": user.get("username"),
+            "profile_picture": user.get("profile_picture") or "",
+            "plan": user.get("plan") or "free",
+        }
 
     def recent_active_sessions(self, limit=25):
         rows = self.client.select(
@@ -127,7 +137,7 @@ class SupabaseUsersRepository:
             order="updated_at.desc",
             limit=limit,
         )
-        return [self._to_app_user(user, include_social=False) for user in rows]
+        return self._with_social_counts([self._to_app_user(user, include_social=False) for user in rows])
 
     def similarity_suggestions(self, user_id, limit=10, excluded_ids=None):
         excluded_ids = set(str(item) for item in (excluded_ids or set()))
@@ -148,7 +158,10 @@ class SupabaseUsersRepository:
             if len(filtered_rows) >= limit:
                 break
 
-        users_by_id = {str(user.get("id") or user.get("_id")): user for user in self.find_many_by_ids(neighbor_ids)}
+        users_by_id = {
+            str(user.get("id") or user.get("_id")): user
+            for user in self._with_social_counts(self.find_many_by_ids(neighbor_ids))
+        }
         suggestions = []
         for row in filtered_rows:
             neighbor_id = str(row.get("neighbor_id") or "")
@@ -157,6 +170,20 @@ class SupabaseUsersRepository:
                 continue
             suggestions.append({"user": user, "edge": row})
         return suggestions
+
+    def _with_social_counts(self, users):
+        ids = [str(user.get("_id") or user.get("id")) for user in users]
+        if not ids:
+            return users
+        counts = {
+            str(row["user_id"]): row
+            for row in self.client.rpc("profile_social_counts", {"p_user_ids": ids})
+        }
+        for user, user_id in zip(users, ids):
+            summary = counts.get(user_id) or {}
+            user["followerCount"] = int(summary.get("follower_count") or 0)
+            user["followingCount"] = int(summary.get("following_count") or 0)
+        return users
 
     def upsert_similarity_edges(self, user_id, edges):
         payloads = []

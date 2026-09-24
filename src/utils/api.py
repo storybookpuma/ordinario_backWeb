@@ -78,11 +78,17 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
                 try:
                     count = cache.increment(cache_key, ttl=window_seconds)
                 except Exception:
+                    if current_app.config.get("IS_PRODUCTION"):
+                        current_app.logger.exception("Distributed rate limit unavailable")
+                        return json_error("Servicio temporalmente no disponible.", 503, code="rate_limit_unavailable")
                     current_app.logger.warning("Distributed rate limit unavailable; falling back to local bucket", exc_info=True)
                 else:
                     if count > limit:
                         return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
                     return fn(*args, **kwargs)
+
+            if current_app.config.get("IS_PRODUCTION"):
+                return json_error("Servicio temporalmente no disponible.", 503, code="rate_limit_unavailable")
 
             key = (fn.__name__, identifier)
             now = time.time()

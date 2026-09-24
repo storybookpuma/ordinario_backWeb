@@ -1,8 +1,9 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from io import BytesIO
-import json
 import zipfile
+
+import ijson
 
 
 MAX_IMPORT_FILES = 40
@@ -35,7 +36,8 @@ def signal_strength(ms_played, skipped):
 
 
 def safe_zip_json_entries(file_bytes):
-    with zipfile.ZipFile(BytesIO(file_bytes)) as archive:
+    source = BytesIO(file_bytes) if isinstance(file_bytes, bytes) else file_bytes
+    with zipfile.ZipFile(source) as archive:
         entries = [entry for entry in archive.infolist() if entry.filename.endswith(".json")]
         if len(entries) > MAX_IMPORT_FILES:
             raise ValueError("El archivo ZIP contiene demasiados JSON.")
@@ -47,26 +49,31 @@ def safe_zip_json_entries(file_bytes):
                 raise ValueError("El ZIP contiene rutas inválidas.")
             if "Streaming_History_Audio" not in entry.filename:
                 continue
-            yield entry.filename, archive.read(entry)
+            with archive.open(entry) as entry_stream:
+                yield entry.filename, entry_stream
 
 
 def json_file_entries(filename, file_bytes):
-    yield filename or "spotify-history.json", file_bytes
+    yield filename or "spotify-history.json", BytesIO(file_bytes) if isinstance(file_bytes, bytes) else file_bytes
 
 
 def iter_history_items(filename, file_bytes):
-    try:
-        data = json.loads(file_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"No se pudo leer {filename}.") from exc
-    if not isinstance(data, list):
+    stream = BytesIO(file_bytes) if isinstance(file_bytes, bytes) else file_bytes
+    # ZipExtFile supports peek; other seekable uploads can rewind after reading.
+    prefix = stream.peek(4096) if hasattr(stream, "peek") else stream.read(4096)
+    if not hasattr(stream, "peek"):
+        stream.seek(0)
+    if not prefix.lstrip().startswith(b"["):
         raise ValueError(f"{filename} no contiene un historial válido.")
-    for item in data:
-        if isinstance(item, dict):
-            yield item
+    try:
+        for item in ijson.items(stream, "item"):
+            if isinstance(item, dict):
+                yield item
+    except (ijson.JSONError, UnicodeDecodeError) as exc:
+        raise ValueError(f"No se pudo leer {filename}.") from exc
 
 
-def import_spotify_history(repos, user_id, *, filename, file_bytes, content_type=None, mode="replace"):
+def import_spotify_history(repos, user_id, *, filename, file_bytes, mode="replace"):
     if mode not in ("replace", "merge"):
         raise ValueError("Modo de importación inválido.")
     if filename and filename.lower().endswith(".zip"):

@@ -6,6 +6,8 @@ services:
     startCommand: gunicorn src.app:app --bind 0.0.0.0:$PORT
     healthCheckPath: /readyz
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_PROVIDER
         value: supabase
       - key: PYTHON_VERSION
@@ -16,6 +18,8 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: rq worker --url $REDIS_URL spotify
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_PROVIDER
         value: supabase
       - key: PYTHON_VERSION

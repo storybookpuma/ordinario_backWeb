@@ -25,13 +25,14 @@ def main():
             users_repository.update_by_email(args.email.lower(), {"$set": {"plan": "plus"}})
             user = users_repository.find_by_email(args.email.lower())
 
-        result = import_spotify_history(
-            repositories,
-            user["_id"],
-            filename=path.name,
-            file_bytes=path.read_bytes(),
-            mode=args.mode,
-        )
+        with path.open("rb") as stream:
+            result = import_spotify_history(
+                repositories,
+                user["_id"],
+                filename=path.name,
+                file_bytes=stream,
+                mode=args.mode,
+            )
         print(result)
 
 

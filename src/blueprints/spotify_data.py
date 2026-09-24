@@ -4,6 +4,7 @@ from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import logging
 import spotipy
+import uuid
 
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
@@ -32,12 +33,8 @@ def _invalidate_premium_caches(user_id):
     invalidate_user_profile_caches(cache, user_id)
 
 
-def _is_plus_user(user):
-    return is_plus_user(user)
-
-
 def _require_plus_user(user):
-    if not _is_plus_user(user):
+    if not is_plus_user(user):
         return jsonify({"message": "SongBox Plus es requerido para esta función.", "code": "plus_required"}), 403
     return None
 
@@ -421,7 +418,14 @@ def spotify_import():
 
     try:
         mode = request.args.get("mode", "replace")
-        file_bytes = upload.read()
+        if mode not in ("replace", "merge") or not upload.filename or not upload.filename.lower().endswith((".zip", ".json")):
+            return jsonify({"message": "Archivo o modo de importación inválido."}), 400
+
+        upload.stream.seek(0, 2)
+        size = upload.stream.tell()
+        upload.stream.seek(0)
+        if size > current_app.config["SPOTIFY_IMPORT_MAX_CONTENT_LENGTH"]:
+            return jsonify({"message": "El historial de Spotify es demasiado grande."}), 413
 
         redis_url = current_app.config.get("REDIS_URL")
         queue = create_queue(redis_url, name="spotify") if redis_url else None
@@ -429,29 +433,40 @@ def spotify_import():
         if queue:
             from ..jobs.spotify_import import run_spotify_import_job
 
-            job = enqueue_job(
-                queue,
-                run_spotify_import_job,
-                str(user["_id"]),
-                upload.filename,
-                file_bytes,
-                mode,
-                job_id=None,
-                ttl=900,
-                result_ttl=3600,
-                failure_ttl=86400,
-                retry_intervals=[60],
-                meta={"user_id": str(user["_id"])},
-            )
-            if job:
-                return jsonify({"message": "Importación en proceso.", "jobId": job.id}), 202
+            storage = current_app.extensions["supabase"]
+            bucket = current_app.config["SPOTIFY_IMPORT_BUCKET"]
+            storage_path = f"{user['_id']}/{uuid.uuid4().hex}"
+            storage.upload_storage_stream(bucket, storage_path, upload.stream,
+                                          upload.content_type or "application/octet-stream", size)
+            try:
+                job = enqueue_job(
+                    queue,
+                    run_spotify_import_job,
+                    str(user["_id"]),
+                    upload.filename,
+                    storage_path,
+                    mode,
+                    ttl=3600,
+                    job_timeout=1800,
+                    result_ttl=3600,
+                    failure_ttl=86400,
+                    meta={"user_id": str(user["_id"])},
+                )
+                if not job:
+                    raise RuntimeError("Import job could not be queued")
+            except Exception:
+                storage.delete_storage(bucket, storage_path)
+                raise
+            return jsonify({"message": "Importación en proceso.", "jobId": job.id}), 202
+
+        if redis_url or current_app.config["IS_PRODUCTION"]:
+            return jsonify({"message": "Servicio de importación temporalmente no disponible."}), 503
 
         result = import_spotify_history(
             repos,
             user["_id"],
             filename=upload.filename,
-            file_bytes=file_bytes,
-            content_type=upload.content_type,
+            file_bytes=upload.stream,
             mode=mode,
         )
         cache = current_app.extensions.get("cache")

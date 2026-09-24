@@ -2,6 +2,7 @@ import importlib
 import io
 import json
 import os
+import tempfile
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -85,6 +86,33 @@ class ImportServiceTests(unittest.TestCase):
         import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play(), mode="merge")
         self.assertEqual(self.repos.spotify_import_batches.finish_import.call_args.kwargs, {"replace": False})
 
+    def test_json_import_reads_in_chunks_from_file_object(self):
+        from src.services.spotify_import import import_spotify_history
+
+        class ChunkOnlyStream(io.BytesIO):
+            def read(self, size=-1):
+                if size < 0:
+                    raise AssertionError("Reading the entire upload into memory is not allowed")
+                return super().read(size)
+
+        result = import_spotify_history(self.repos, "user-1", filename="history.json",
+                                        file_bytes=ChunkOnlyStream(valid_play()))
+        self.assertEqual(result["processed"], 1)
+
+    def test_zip_import_streams_decompressed_entries(self):
+        from src.services.spotify_import import import_spotify_history
+
+        data = history_zip([("Streaming_History_Audio_0.json", valid_play())])
+        result = import_spotify_history(self.repos, "user-1", filename="history.zip", file_bytes=io.BytesIO(data))
+        self.assertEqual(result["processed"], 1)
+
+    def test_bad_zip_preserves_old_history(self):
+        from src.services.spotify_import import import_spotify_history
+
+        with self.assertRaises(zipfile.BadZipFile):
+            import_spotify_history(self.repos, "user-1", filename="history.zip", file_bytes=io.BytesIO(b"bad zip"))
+        self.repos.spotify_import_batches.finish_import.assert_not_called()
+
     def test_invalid_mode_does_not_create_batch(self):
         from src.services.spotify_import import import_spotify_history
 
@@ -105,10 +133,13 @@ class ImportStatusTests(unittest.TestCase):
         self.app = self.app_module.app
         self.old_repos = self.app.extensions["repositories"]
         self.old_cache = self.app.extensions["cache"]
+        self.old_storage = self.app.extensions["supabase"]
         self.old_redis_url = self.app.config.get("REDIS_URL")
         users = SimpleNamespace(find_basic_by_identity=lambda _: {"_id": "user-1", "plan": "plus"})
         self.app.extensions["repositories"] = SimpleNamespace(users=users)
         self.app.extensions["cache"] = TimedCache()
+        self.storage = MagicMock()
+        self.app.extensions["supabase"] = self.storage
         self.app.config["REDIS_URL"] = "redis://example"
         self.client = self.app.test_client()
         with self.app.app_context():
@@ -118,6 +149,7 @@ class ImportStatusTests(unittest.TestCase):
     def tearDown(self):
         self.app.extensions["repositories"] = self.old_repos
         self.app.extensions["cache"] = self.old_cache
+        self.app.extensions["supabase"] = self.old_storage
         self.app.config["REDIS_URL"] = self.old_redis_url
 
     def test_other_users_job_is_rejected_before_result_is_read(self):
@@ -170,6 +202,55 @@ class ImportStatusTests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 202)
         self.assertEqual(enqueue.call_args.kwargs["meta"], {"user_id": "user-1"})
+        self.assertEqual(enqueue.call_args.args[5], "replace")
+        self.assertTrue(enqueue.call_args.args[4].startswith("user-1/"))
+        self.assertIsInstance(enqueue.call_args.args[4], str)
+        self.assertEqual(self.storage.upload_storage_stream.call_args.args[-1], len(valid_play()))
+
+    def test_unavailable_queue_does_not_import_on_web_in_production(self):
+        from src.blueprints import spotify_data
+
+        self.app.config["IS_PRODUCTION"] = True
+        try:
+            with patch.object(spotify_data, "create_queue", return_value=None):
+                response = self.client.post(
+                    "/spotify/import", headers=self.headers,
+                    data={"file": (io.BytesIO(valid_play()), "history.json")},
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(response.status_code, 503)
+            self.storage.upload_storage_stream.assert_not_called()
+        finally:
+            self.app.config["IS_PRODUCTION"] = False
+
+    def test_enqueue_failure_deletes_temp_file(self):
+        from src.blueprints import spotify_data
+
+        with patch.object(spotify_data, "create_queue", return_value=MagicMock()), \
+                patch.object(spotify_data, "enqueue_job", side_effect=RuntimeError("queue error")):
+            response = self.client.post(
+                "/spotify/import", headers=self.headers,
+                data={"file": (io.BytesIO(valid_play()), "history.json")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 500)
+        self.storage.delete_storage.assert_called_once()
+
+    def test_worker_downloads_stream_and_cleans_up(self):
+        from src.jobs.spotify_import import run_spotify_import_job
+        from src.blueprints import spotify_data
+        from src.services import spotify_import as importer
+
+        self.storage.download_storage_stream.return_value = tempfile.SpooledTemporaryFile(max_size=100)
+        self.storage.download_storage_stream.return_value.write(valid_play())
+        self.storage.download_storage_stream.return_value.seek(0)
+        self.app.extensions["repositories"].users.find_basic_by_id = lambda _: {"_id": "user-1"}
+        with patch.object(importer, "import_spotify_history", return_value={"processed": 1}) as process, \
+                patch.object(spotify_data, "safe_recompute_taste_profile"):
+            result = run_spotify_import_job("user-1", "history.json", "user-1/file", "replace")
+        self.assertEqual(result["processed"], 1)
+        self.assertTrue(hasattr(process.call_args.kwargs["file_bytes"], "read"))
+        self.storage.delete_storage.assert_called_once_with("spotify-imports", "user-1/file")
 
 
 if __name__ == "__main__":

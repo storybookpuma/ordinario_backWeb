@@ -1,4 +1,27 @@
+import logging
+import tempfile
+import time
+
 import requests
+from flask import g, has_request_context
+
+
+logger = logging.getLogger(__name__)
+
+
+class InstrumentedSupabaseSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        start = time.perf_counter()
+        path = url.split("/rest/v1/", 1)[-1].split("/", 1)[0] if "/rest/v1/" in url else "storage"
+        try:
+            return super().request(method, url, **kwargs)
+        finally:
+            duration_ms = (time.perf_counter() - start) * 1000
+            if has_request_context():
+                g.supabase_calls = getattr(g, "supabase_calls", 0) + 1
+                g.supabase_duration_ms = getattr(g, "supabase_duration_ms", 0.0) + duration_ms
+            if duration_ms >= 500:
+                logger.warning("Slow Supabase request method=%s resource=%s duration_ms=%.1f", method, path, duration_ms)
 
 
 ALLOWED_TABLES = {
@@ -29,6 +52,7 @@ ALLOWED_RPCS = {
     "activity_feed",
     "entity_comment_count",
     "finish_spotify_history_import",
+    "profile_social_counts",
     "rating_summary",
     "top_rated_entities",
 }
@@ -44,7 +68,7 @@ class SupabaseRestClient:
             "Authorization": f"Bearer {service_role_key}",
             "Content-Type": "application/json",
         }
-        self.session = requests.Session()
+        self.session = InstrumentedSupabaseSession()
 
     def select_one(self, table, **filters):
         rows = self.select(table, limit=1, **filters)
@@ -181,6 +205,46 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.json()
 
+    def upload_storage_stream(self, bucket, path, file_stream, content_type, size):
+        storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
+        response = self.session.post(
+            storage_url,
+            headers={
+                "apikey": self.headers["apikey"],
+                "Authorization": self.headers["Authorization"],
+                "Content-Type": content_type,
+                "Content-Length": str(size),
+            },
+            data=file_stream,
+            timeout=120,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def download_storage_stream(self, bucket, path, max_bytes):
+        storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
+        response = self.session.get(
+            storage_url,
+            headers={"apikey": self.headers["apikey"], "Authorization": self.headers["Authorization"]},
+            stream=True,
+            timeout=120,
+        )
+        result = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+        try:
+            with response:
+                response.raise_for_status()
+                size = 0
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise ValueError("El historial de Spotify es demasiado grande.")
+                    result.write(chunk)
+            result.seek(0)
+            return result
+        except Exception:
+            result.close()
+            raise
+
     def delete_storage(self, bucket, path):
         storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
         response = self.session.delete(
@@ -208,7 +272,8 @@ class SupabaseRestClient:
             timeout=30,
         )
         response.raise_for_status()
-        return response.json()
+        # PostgREST may respond with 204 and no body for void-returning RPCs.
+        return response.json() if response.content else None
 
     def _eq_filters(self, filters):
         result = {}

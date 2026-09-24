@@ -103,13 +103,26 @@ class RedisCache:
         self.delete_prefix("")
 
 
-def create_cache(redis_url=None, default_ttl=300):
+def create_cache(redis_url=None, default_ttl=300, require_redis=False):
     if redis_url:
         try:
             return RedisCache(redis_url, default_ttl=default_ttl)
         except Exception:
+            if require_redis:
+                raise RuntimeError("Redis is required for production cache and JWT revocation")
             logger.exception("Redis cache unavailable; falling back to in-memory cache")
+    if require_redis:
+        raise RuntimeError("REDIS_URL is required for production cache and JWT revocation")
     return TimedCache(default_ttl=default_ttl)
+
+
+def invalidate_user_session_caches(cache, *, email=None, user_id=None):
+    if not cache:
+        return
+    for identity in (email, user_id):
+        if identity:
+            cache.delete(f"session_user:{identity}")
+            cache.delete(f"basic_user:{identity}")
 
 
 def invalidate_user_home_caches(cache, user_id):

@@ -7,7 +7,7 @@ from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from ..services.entitlements import is_plus_user, parse_datetime, plus_status
-from ..utils.cache import invalidate_user_profile_caches
+from ..utils.cache import invalidate_user_profile_caches, invalidate_user_session_caches
 from ..utils.api import internal_error, json_error
 
 bp = Blueprint("billing", __name__)
@@ -69,12 +69,8 @@ def _invalidate_user_caches(user):
         return
     user_id = user.get("_id") or user.get("id")
     email = user.get("email")
-    if email:
-        cache.delete(f"session_user:{email}")
-        cache.delete(f"basic_user:{email}")
+    invalidate_user_session_caches(cache, email=email, user_id=user_id)
     if user_id:
-        cache.delete(f"session_user:{user_id}")
-        cache.delete(f"basic_user:{user_id}")
         cache.delete_prefix(f"mobile:premium:v9:{user_id}:")
         invalidate_user_profile_caches(cache, user_id)
         cache.delete(f"premium_dashboard:{user_id}")

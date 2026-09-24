@@ -16,7 +16,7 @@ from .config import Config
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit
 from .utils.perf import now_ms, elapsed_ms, log_perf
-from .utils.cache import TimedCache, create_cache
+from .utils.cache import TimedCache, create_cache, invalidate_user_session_caches
 from .serializers import serialize_current_user, serialize_public_profile, serialize_comment, serialize_public_comment
 from .security import encrypt_token
 from werkzeug.utils import secure_filename
@@ -164,7 +164,7 @@ ratings_repository = repositories.ratings
 # Exponer repositorios y cache a blueprints vía extensions
 app.extensions = getattr(app, "extensions", {})
 app.extensions["repositories"] = repositories
-app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=300)
+app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=300, require_redis=app.config["IS_PRODUCTION"])
 app.extensions["spotify_auth_codes"] = TimedCache(default_ttl=600)
 
 jwt = JWTManager(app)
@@ -177,6 +177,8 @@ def check_if_token_revoked(jwt_header, jwt_payload):
         return False
     cache = app.extensions.get("cache")
     if not cache:
+        if app.config["IS_PRODUCTION"]:
+            raise RuntimeError("JWT revocation store is unavailable")
         return False
     return cache.get(f"jwt:blocklist:{jti}") is not None
 
@@ -193,12 +195,17 @@ else:
 def assign_request_id():
     g.request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     g.request_started_at = now_ms()
+    g.supabase_calls = 0
+    g.supabase_duration_ms = 0.0
 
 
 @app.after_request
 def add_request_id_header(response):
     response.headers["X-Request-ID"] = getattr(g, "request_id", "")
     duration = elapsed_ms(getattr(g, "request_started_at", now_ms()))
+    if getattr(g, "supabase_calls", 0):
+        log_perf("supabase_http", request_id=g.request_id, path=request.path,
+                 calls=g.supabase_calls, duration_ms=round(g.supabase_duration_ms, 1))
     if request.path.startswith(("/mobile", "/search", "/notifications", "/social")):
         log_perf("http_request", duration_ms=duration, method=request.method, path=request.path, status=response.status_code)
     return response
@@ -294,12 +301,8 @@ def invalidate_user_cache(email=None, user_id=None):
     cache = app.extensions.get("cache")
     if not cache:
         return
-    if email:
-        cache.delete(f"session_user:{email}")
-        cache.delete(f"basic_user:{email}")
+    invalidate_user_session_caches(cache, email=email, user_id=user_id)
     if user_id:
-        cache.delete(f"session_user:{user_id}")
-        cache.delete(f"basic_user:{user_id}")
         cache.delete(f"profile_details:{user_id}")
 
 
@@ -335,6 +338,11 @@ def healthz():
 def readyz():
     try:
         users_repository.client.select("app_users", limit=1, columns="id")
+        if app.config["IS_PRODUCTION"]:
+            cache = app.extensions["cache"]
+            if not hasattr(cache, "client"):
+                raise RuntimeError("Distributed cache is unavailable")
+            cache.client.ping()
         return jsonify({
             "status": "ready",
             "database_provider": "supabase",
@@ -808,8 +816,8 @@ def search_profiles_payload(query, limit, offset, current_user):
             continue
         profile["isFollowing"] = profile_id in current_following
         profile["counts"] = {
-            "followers": len(user.get("followers", []) or []),
-            "following": len(user.get("following", []) or []),
+            "followers": user.get("followerCount", len(user.get("followers", []) or [])),
+            "following": user.get("followingCount", len(user.get("following", []) or [])),
         }
         profiles.append(profile)
     return profiles
@@ -895,8 +903,8 @@ def social_suggestions():
                 favorites = favorites_by_user_id.get(str(user.get("_id") or user.get("id")), [])
                 profile = serialize_public_profile(user)
                 profile["counts"] = {
-                    "followers": len(user.get("followers", []) or []),
-                    "following": len(user.get("following", []) or []),
+                    "followers": user.get("followerCount", len(user.get("followers", []) or [])),
+                    "following": user.get("followingCount", len(user.get("following", []) or [])),
                     "favorites": len(favorites),
                 }
                 profile["sharedFavoritesCount"] = edge.get("shared_favorites_count", 0)
@@ -920,8 +928,8 @@ def social_suggestions():
             score = shared_count * 10 + min(len(favorites), 20)
             profile = serialize_public_profile(user)
             profile["counts"] = {
-                "followers": len(user.get("followers", []) or []),
-                "following": len(user.get("following", []) or []),
+                "followers": user.get("followerCount", len(user.get("followers", []) or [])),
+                "following": user.get("followingCount", len(user.get("following", []) or [])),
                 "favorites": len(favorites),
             }
             profile["sharedFavoritesCount"] = shared_count

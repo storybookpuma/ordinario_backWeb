@@ -21,6 +21,7 @@ class Config:
     MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH", 30 * 1024 * 1024))
     PROFILE_IMAGE_MAX_BYTES = int(os.getenv("PROFILE_IMAGE_MAX_BYTES", 5 * 1024 * 1024))
     SPOTIFY_IMPORT_MAX_CONTENT_LENGTH = int(os.getenv("SPOTIFY_IMPORT_MAX_CONTENT_LENGTH", 30 * 1024 * 1024))
+    SPOTIFY_IMPORT_BUCKET = os.getenv("SPOTIFY_IMPORT_BUCKET", "spotify-imports")
     UPLOAD_FOLDER = os.getenv("UPLOAD_FOLDER", "static/uploads/profile_pictures")
     CORS_ORIGINS = _csv_env("CORS_ORIGINS")
     FRONTEND_DEEP_LINK = os.getenv("FRONTEND_DEEP_LINK", "frontsb://login")
