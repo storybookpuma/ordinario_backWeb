@@ -8,6 +8,13 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,7 +26,13 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt ruff==0.17.1 pip-audit==2.10.1
+
+      - name: Catch undefined names
+        run: ruff check --select F821,F822,F823 src tests scripts
+
+      - name: Audit pinned runtime dependencies
+        run: pip-audit --disable-pip --no-deps -r requirements.txt
 
       - name: Compile source
         run: python -m compileall src
@@ -31,4 +44,5 @@ jobs:
           SUPABASE_URL: https://example.supabase.co
           SUPABASE_SERVICE_ROLE_KEY: ci-service-role-key
           CREATE_DB_INDEXES: 'false'
+          REDIS_TEST_URL: redis://localhost:6379/15
         run: python -m unittest discover -s tests

@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+import threading
 from datetime import datetime, date
 
 try:
@@ -22,6 +23,7 @@ class TimedCache:
 
     def __init__(self, default_ttl=300):
         self._store = {}
+        self._lock = threading.RLock()
         self.default_ttl = default_ttl
 
     def get(self, key):
@@ -41,6 +43,12 @@ class TimedCache:
 
     def delete(self, key):
         self._store.pop(key, None)
+
+    def pop(self, key):
+        with self._lock:
+            value = self.get(key)
+            self.delete(key)
+            return value
 
     def delete_prefix(self, prefix):
         keys_to_remove = [k for k in self._store if k.startswith(prefix)]
@@ -86,18 +94,28 @@ class RedisCache:
     def delete(self, key):
         self.client.delete(self._key(key))
 
+    def pop(self, key):
+        value = self.client.getdel(self._key(key))
+        return json.loads(value) if value is not None else None
+
     def delete_prefix(self, prefix):
         pattern = self._key(f"{prefix}*")
-        keys = list(self.client.scan_iter(match=pattern, count=100))
-        if keys:
-            self.client.delete(*keys)
+        batch = []
+        for key in self.client.scan_iter(match=pattern, count=100):
+            batch.append(key)
+            if len(batch) >= 100:
+                self.client.unlink(*batch)
+                batch = []
+        if batch:
+            self.client.unlink(*batch)
 
     def increment(self, key, ttl=None):
         redis_key = self._key(key)
-        value = self.client.incr(redis_key)
-        if value == 1:
-            self.client.expire(redis_key, ttl or self.default_ttl)
-        return value
+        return int(self.client.eval(
+            "local n = redis.call('INCR', KEYS[1]); "
+            "if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end; return n",
+            1, redis_key, ttl or self.default_ttl,
+        ))
 
     def clear(self):
         self.delete_prefix("")

@@ -7,19 +7,20 @@ from dotenv import load_dotenv
 from urllib.parse import urlencode
 from collections import Counter
 import uuid
-from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+import hashlib
+import hmac
+import secrets
 
 load_dotenv()
 
-from .spotify_integration import create_spotify_oauth, get_valid_spotify_token, verify_entity_exists
+from .spotify_integration import create_spotify_oauth, get_valid_spotify_token
 from .config import Config
 from .repositories.factory import create_repositories
-from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit
+from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit
 from .utils.perf import now_ms, elapsed_ms, log_perf
-from .utils.cache import TimedCache, create_cache, invalidate_user_session_caches
-from .serializers import serialize_current_user, serialize_public_profile, serialize_comment, serialize_public_comment
+from .utils.cache import create_cache, invalidate_user_session_caches
+from .serializers import serialize_current_user, serialize_public_profile
 from .security import encrypt_token
-from werkzeug.utils import secure_filename
 from flask_cors import CORS
 import spotipy
 from spotipy.oauth2 import SpotifyClientCredentials
@@ -53,43 +54,12 @@ if os.getenv("SENTRY_DSN") and sentry_sdk and FlaskIntegration:
 
 
 def get_spotify_redirect_uri():
-    proto = request.headers.get("X-Forwarded-Proto", request.scheme).split(",")[0].strip()
-    host = request.headers.get("X-Forwarded-Host", request.host).split(",")[0].strip()
-    return f"{proto}://{host}/callback"
-
-
-def encode_spotify_state(email, return_url=None):
-    if not email or len(email) > 120:
-        raise ValueError("Invalid Spotify state email.")
-
-    payload = {"email": email.lower()}
-    if is_allowed_frontend_return_url(return_url):
-        payload["return_url"] = return_url
-
-    serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"] or app.config["JWT_SECRET_KEY"])
-    return serializer.dumps(payload, salt="spotify-oauth-state")
-
-
-def decode_spotify_state(state):
-    try:
-        serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"] or app.config["JWT_SECRET_KEY"])
-        payload = serializer.loads(
-            state,
-            salt="spotify-oauth-state",
-            max_age=app.config["SPOTIFY_STATE_MAX_AGE_SECONDS"],
-        )
-    except SignatureExpired as error:
-        raise ValueError("Spotify state expired.") from error
-    except (BadSignature, TypeError) as error:
-        raise ValueError("Invalid Spotify state.") from error
-
-    email = payload.get("email") if isinstance(payload, dict) else None
-    return_url = payload.get("return_url") if isinstance(payload, dict) else None
-    if not email or len(email) > 120:
-        raise ValueError("Invalid Spotify state.")
-    if return_url and not is_allowed_frontend_return_url(return_url):
-        raise ValueError("Invalid Spotify return URL.")
-    return email.lower(), return_url
+    configured = os.getenv("SPOTIFY_REDIRECT_URI")
+    if configured:
+        return configured
+    if app.config["IS_PRODUCTION"]:
+        raise RuntimeError("SPOTIFY_REDIRECT_URI is required in production")
+    return f"{request.host_url.rstrip('/')}/callback"
 
 
 def is_allowed_frontend_return_url(return_url):
@@ -118,11 +88,11 @@ def validate_password_strength(password):
         raise ValidationError({"password": ["Debe tener al menos 8 caracteres."]})
 
 
-def create_spotify_exchange_code(email):
-    code = str(uuid.uuid4())
+def create_spotify_exchange_code(user_id, verifier_hash):
+    code = secrets.token_urlsafe(32)
     app.extensions["spotify_auth_codes"].set(
-        code,
-        {"email": email},
+        f"oauth:exchange:{code}",
+        {"user_id": str(user_id), "verifier_hash": verifier_hash},
         ttl=app.config["SPOTIFY_EXCHANGE_CODE_MINUTES"] * 60,
     )
     return code
@@ -165,7 +135,7 @@ ratings_repository = repositories.ratings
 app.extensions = getattr(app, "extensions", {})
 app.extensions["repositories"] = repositories
 app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=300, require_redis=app.config["IS_PRODUCTION"])
-app.extensions["spotify_auth_codes"] = TimedCache(default_ttl=600)
+app.extensions["spotify_auth_codes"] = app.extensions["cache"]
 
 jwt = JWTManager(app)
 
@@ -425,17 +395,26 @@ def login():
         return internal_error("Error al iniciar sesión.")
 
 # Endpoint para iniciar la autenticación con Spotify
-@app.route('/auth/spotify')
+@app.route('/auth/spotify/start', methods=['POST'])
+@jwt_required()
 @rate_limit(20)
 def auth_spotify():
-    user_email = request.args.get('state')
-    return_url = request.args.get('return_url')
-    if not user_email:
-        return jsonify({"error": "State parameter missing"}), 400
+    user = users_repository.find_basic_by_identity(get_jwt_identity())
+    if not user:
+        return json_error("Usuario no encontrado.", 404)
+    return_url = get_string_field(get_json_body(), "return_url", required=False, max_length=1000)
+    if return_url and not is_allowed_frontend_return_url(return_url):
+        return json_error("Invalid Spotify return URL.", 400)
     try:
-        sp_oauth = create_spotify_oauth(user_email, get_spotify_redirect_uri())
-        auth_url = sp_oauth.get_authorize_url(state=encode_spotify_state(user_email, return_url))
-        return redirect(auth_url)
+        state = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(32)
+        sp_oauth = create_spotify_oauth(user["email"], get_spotify_redirect_uri())
+        auth_url = sp_oauth.get_authorize_url(state=state)
+        app.extensions["spotify_auth_codes"].set(f"oauth:state:{state}", {
+            "user_id": str(user["_id"]), "return_url": return_url,
+            "verifier_hash": hashlib.sha256(verifier.encode()).hexdigest(),
+        }, ttl=app.config["SPOTIFY_STATE_MAX_AGE_SECONDS"])
+        return jsonify({"authUrl": auth_url, "exchangeVerifier": verifier})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
     except RuntimeError:
@@ -451,19 +430,22 @@ def spotify_callback():
     if not code or not state:
         return jsonify({"error": "Faltan los parámetros 'code' o 'state'."}), 400
 
-    try:
-        user_email, return_url = decode_spotify_state(state)
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
+    payload = app.extensions["spotify_auth_codes"].pop(f"oauth:state:{state}")
+    if not payload:
+        return json_error("Invalid or expired Spotify state.", 400)
+    user = users_repository.find_basic_by_id(payload["user_id"])
+    if not user:
+        return json_error("Usuario no encontrado.", 404)
+    return_url = payload.get("return_url")
 
     try:
         # Obtener el token de acceso de Spotify
-        sp_oauth = create_spotify_oauth(user_email, get_spotify_redirect_uri())
+        sp_oauth = create_spotify_oauth(user["email"], get_spotify_redirect_uri())
         token_info = sp_oauth.get_access_token(code, as_dict=True)
 
         # Actualizar los datos del usuario con los tokens de Spotify
-        users_repository.update_by_email(
-            user_email,
+        users_repository.update_by_id(
+            user["_id"],
             {'$set': {
                 'spotify_access_token': encrypt_token(app, token_info['access_token']),
                 'spotify_refresh_token': encrypt_token(app, token_info.get('refresh_token')),
@@ -471,7 +453,8 @@ def spotify_callback():
             }}
         )
 
-        exchange_code = create_spotify_exchange_code(user_email)
+        invalidate_user_cache(user["email"], user["_id"])
+        exchange_code = create_spotify_exchange_code(user["_id"], payload["verifier_hash"])
 
         # Redirigir al frontend utilizando un deep link
         redirect_url = build_frontend_redirect_url(return_url, {"spotify_code": exchange_code})
@@ -488,13 +471,14 @@ def exchange_spotify_auth_code():
     try:
         data = get_json_body()
         code = get_string_field(data, 'code', max_length=120)
-        payload = app.extensions["spotify_auth_codes"].get(code)
+        verifier = get_string_field(data, 'verifier', max_length=120)
+        payload = app.extensions["spotify_auth_codes"].pop(f"oauth:exchange:{code}")
         if not payload:
             return jsonify({"message": "Código de autenticación inválido o expirado."}), 400
 
-        app.extensions["spotify_auth_codes"].delete(code)
-        email = payload["email"]
-        user = users_repository.find_by_email(email)
+        if not hmac.compare_digest(payload["verifier_hash"], hashlib.sha256(verifier.encode()).hexdigest()):
+            return json_error("Invalid authentication verifier.", 400)
+        user = users_repository.find_by_id(payload["user_id"])
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 

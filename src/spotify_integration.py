@@ -1,7 +1,6 @@
 # spotify_integration.py
 
 import os
-import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 import time
 import logging
@@ -70,18 +69,3 @@ def get_valid_spotify_token(user_identity, users_repository):
     except Exception:
         logger.exception("Error en get_valid_spotify_token")
         return None
-
-def verify_entity_exists(entity_type, entity_id, sp):
-    try:
-        if entity_type == 'album':
-            sp.album(entity_id)
-        elif entity_type == 'artist':
-            sp.artist(entity_id)
-        elif entity_type == 'song':
-            sp.track(entity_id)
-        else:
-            return False  # Tipo de entidad inválido
-        return True  # Si no hay excepciones, la entidad existe
-    except spotipy.exceptions.SpotifyException as e:
-        logger.error("La entidad no existe en Spotify: %s", e)
-        return False
