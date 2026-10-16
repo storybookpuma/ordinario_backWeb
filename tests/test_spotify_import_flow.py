@@ -45,7 +45,8 @@ class ImportServiceTests(unittest.TestCase):
 
         result = import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play())
         self.assertEqual(result["processed"], 1)
-        self.repos.music_signals.insert_many.assert_called_once()
+        self.repos.music_signals.stage_import.assert_called_once()
+        self.repos.music_signals.insert_many.assert_not_called()
         self.repos.spotify_import_batches.finish_import.assert_called_once()
         self.assertEqual(self.repos.spotify_import_batches.finish_import.call_args.kwargs, {"replace": True})
         self.repos.music_signals.delete_import_batch.assert_not_called()

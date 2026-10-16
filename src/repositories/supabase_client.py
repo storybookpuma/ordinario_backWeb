@@ -25,6 +25,7 @@ class InstrumentedSupabaseSession(requests.Session):
 
 
 ALLOWED_TABLES = {
+    "spotify_import_staging",
     "app_users",
     "artist_release_refreshes",
     "artist_releases",
@@ -49,6 +50,7 @@ ALLOWED_TABLES = {
 }
 
 ALLOWED_RPCS = {
+    "expire_spotify_imports",
     "activity_feed",
     "entity_comment_count",
     "finish_spotify_history_import",
@@ -257,6 +259,17 @@ class SupabaseRestClient:
         )
         response.raise_for_status()
         return response.text
+
+    def list_storage(self, bucket, prefix="", offset=0, limit=100):
+        response = self.session.post(
+            f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/list/{bucket}",
+            headers=self.headers,
+            json={"prefix": prefix, "limit": limit, "offset": offset,
+                  "sortBy": {"column": "name", "order": "asc"}},
+            timeout=30,
+        )
+        response.raise_for_status()
+        return response.json()
 
     def public_storage_url(self, bucket, path):
         base = self.base_url.replace("/rest/v1", "")

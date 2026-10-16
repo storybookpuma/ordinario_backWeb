@@ -26,6 +26,9 @@ class SupabaseMusicSignalsRepository:
     def insert_many(self, payloads):
         return self.client.insert_many(self.table, payloads, returning=False)
 
+    def stage_import(self, payloads):
+        return self.client.insert_many("spotify_import_staging", payloads, returning=False)
+
     def upsert(self, user_id, source, signal_type, entity_type, entity_id=None, spotify_id=None, strength=1, metadata=None, import_batch_id=None, occurred_at=None):
         payload = {
             "user_id": str(user_id),
@@ -72,6 +75,6 @@ class SupabaseMusicSignalsRepository:
         return self.client.select(self.table, order="occurred_at.desc", limit=limit, **filters)
 
     def delete_import_batch(self, user_id, batch_id):
-        return self.client.delete_where(self.table, {
+        return self.client.delete_where("spotify_import_staging", {
             "user_id": str(user_id), "import_batch_id": str(batch_id), "source": "spotify_import",
         })

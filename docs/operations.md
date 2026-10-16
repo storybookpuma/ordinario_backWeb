@@ -1,0 +1,86 @@
+# Operations and release checklist
+
+## Verified on 2026-10-16
+
+- Supabase project: `urdcalvkgrbwyjwmktmj` (contains existing users; treat as live).
+- Applied missing billing, import publication, social counts and private Storage migrations.
+- Reconciled activity_feed with user_id/comment_id, revoked anon/authenticated table grants.
+- Removed only the two exact duplicate non-constraint indexes for follows/favorites.
+- Added isolated import staging: partial imports cannot reach user-facing readers.
+- Real Postgres tests of isolation, invalid publication, replace and replay passed in a rolled-back transaction.
+- Real Postgres tests of batch social counts and expiry of abandoned staging passed with rollback.
+- Remote migration timestamps differ from repository filenames (historical MCP application).
+  Compare names AND definitions; do not blindly run `db push` or mark unknown migrations applied.
+
+## Release order
+
+1. Back up the database; verify backup retention/restore procedure in Supabase Dashboard.
+2. Compare all repository migrations with the target catalog. Apply pending ones in order.
+3. Stop/drain old Spotify import workers: their argument format and staging contract changed.
+4. Deploy API and worker from the same backend commit.
+5. Release frontend with authenticated `/auth/spotify/start` and verifier exchange.
+   Old `/auth/spotify?state=email` was removed for security; older builds must upgrade to reconnect.
+6. Verify `/readyz`, one test login + Spotify reconnect, import and ownership checks.
+
+## Required infrastructure
+
+- `APP_ENV=production`; JWT_SECRET_KEY, SECRET_KEY, TOKEN_ENCRYPTION_KEY are stable secrets.
+- `SPOTIFY_REDIRECT_URI` is the registered HTTPS callback; do not derive it from forwarded headers.
+- `REDIS_URL` must use persistent Redis with **noeviction** for JWT revocations, OAuth and RQ.
+  Do not run FLUSHDB or clear the shared cache on a live environment.
+  Separate caches from security/queue storage before allowing eviction or adding heavy workloads.
+- Render web and RQ worker share the same Redis, Supabase and encryption settings.
+- `CORS_ORIGINS` required. Configure it on the worker too because it imports the Flask app.
+- `DATABASE_PROVIDER` was removed from the blueprint: the repository factory is Supabase-only.
+- `spotify-imports` is private. No client-side bucket policies or service keys in frontend.
+- RQ jobs: queued TTL one hour, import timeout 30 minutes; no automatic import retry after an ambiguous commit.
+  Failed uploads can be submitted again; completed batch publication is idempotent.
+
+## Daily maintenance (Render Cron or equivalent)
+
+From the backend directory with the same environment as the worker:
+
+```sh
+python -m scripts.maintain_imports              # preview stale-file count, no writes
+python -m scripts.maintain_imports --apply      # expire incomplete batches and remove files older than 48h
+```
+
+Schedule the apply command daily after reviewing the preview. Never reduce retention below
+the maximum queue/runtime window; the script enforces a 24-hour floor.
+The cron itself has not been provisioned: Render account access is required.
+
+## Verification
+
+```sh
+python -m unittest discover -s tests
+REDIS_TEST_URL=redis://localhost:6379/15 python -m unittest discover -s tests
+ruff check --select F821,F822,F823 src tests scripts
+psql -v ON_ERROR_STOP=1 "$TEST_DATABASE_URL" -f tests/operational_contract.sql
+```
+
+Use a dedicated test Redis database. SQL test requires the application migrations and a
+test/admin DB connection. It does not insert real Spotify data and rolls back all writes.
+
+## Monitoring and acceptance
+
+- Alert on readiness failure, elevated 5xx, worker heartbeat loss, failed imports and queue age > 5 minutes.
+- Track `supabase_http` calls/duration and `songbox.perf` endpoint latency; investigate p95 regressions.
+- Load-test staging with representative data and unique tracks, not the live Spotify API.
+  Record API p50/p95/p99, RSS, queue age, DB calls and Redis memory at agreed concurrent-user targets.
+- Perform a restore drill in a separate project. Backup availability, Render runtime, Redis persistence,
+  alerts and load capacity still require live infrastructure/account validation.
+- Parser smoke benchmark: `python -m scripts.benchmark_import --plays 100000` processed
+  100k unique tracks in ~1.7s with ~27 MiB sampled RSS on the development host. This uses
+  sink repositories: it is NOT a production throughput or concurrent-user capacity claim.
+- Backend pinned dependencies were updated and pip-audit reports no known issues for those
+  pins at review time. Frontend `npm audit fix` removed compatible advisories (including Axios
+  and the critical shell-quote finding); Expo/Jest transitive advisories still require an SDK/tooling
+  upgrade plan. Never use `npm audit fix --force` to downgrade Expo or bypass native compatibility.
+
+## Render discovery
+
+The local frontend env points to `ordinario-backweb-1.onrender.com`, while the fallback used
+`songbox-ordinario.onrender.com`. On inspection the first timed out at 20s and the second
+returned 404 for both readiness routes. Neither result confirms a healthy current deployment.
+Verify services/Redis/worker in Render Dashboard before deploying; repository YAML is desired
+configuration, not proof of provisioned infrastructure.

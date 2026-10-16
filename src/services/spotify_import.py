@@ -1,6 +1,8 @@
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
+import json
+import sqlite3
 import zipfile
 
 import ijson
@@ -10,6 +12,28 @@ MAX_IMPORT_FILES = 40
 MAX_UNCOMPRESSED_BYTES = 220 * 1024 * 1024
 SIGNAL_CHUNK_SIZE = 750
 ENTITY_CHUNK_SIZE = 500
+
+
+class DiskCounter:
+    """Exact summary counts without retaining every unique track/artist in RAM."""
+
+    def __init__(self, connection, kind):
+        self.connection = connection
+        self.kind = kind
+
+    def add(self, key, value):
+        self.connection.execute(
+            "insert into counts(kind, key, value) values (?, ?, ?) "
+            "on conflict(kind, key) do update set value = value + excluded.value",
+            (self.kind, json.dumps(key), value),
+        )
+
+    def most_common(self, limit):
+        rows = self.connection.execute(
+            "select key, value from counts where kind = ? order by value desc, key limit ?",
+            (self.kind, limit),
+        )
+        return [(json.loads(key), value) for key, value in rows]
 
 
 def spotify_track_id(uri):
@@ -92,9 +116,13 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, mode="replac
     skipped = 0
     total_ms = 0
     years = Counter()
-    tracks = Counter()
-    artists = Counter()
-    albums = Counter()
+    # Empty SQLite filename creates an on-disk temporary DB, removed on close.
+    summary_db = sqlite3.connect("")
+    summary_db.execute("pragma cache_size = -4096")
+    summary_db.execute("create table counts(kind text, key text, value integer, primary key(kind,key))")
+    tracks = DiskCounter(summary_db, "tracks")
+    artists = DiskCounter(summary_db, "artists")
+    albums = DiskCounter(summary_db, "albums")
     platforms = Counter()
     signals = []
     entities = {}
@@ -117,11 +145,11 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, mode="replac
                 was_skipped = bool(item.get("skipped"))
                 total_ms += ms_played
                 years[occurred_at.year] += ms_played
-                tracks[(spotify_id, track_name, artist_name or "")] += ms_played
+                tracks.add((spotify_id, track_name, artist_name or ""), ms_played)
                 if artist_name:
-                    artists[artist_name] += ms_played
+                    artists.add(artist_name, ms_played)
                 if album_name:
-                    albums[(album_name, artist_name or "")] += ms_played
+                    albums.add((album_name, artist_name or ""), ms_played)
                 if item.get("platform"):
                     platforms[item.get("platform")] += 1
 
@@ -166,14 +194,14 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, mode="replac
                 processed += 1
 
                 if len(signals) >= SIGNAL_CHUNK_SIZE:
-                    repos.music_signals.insert_many(signals)
+                    repos.music_signals.stage_import(signals)
                     signals = []
                 if len(entities) >= ENTITY_CHUNK_SIZE:
                     repos.music_entities.upsert_many(list(entities.values()))
                     entities = {}
 
         if signals:
-            repos.music_signals.insert_many(signals)
+            repos.music_signals.stage_import(signals)
         if entities:
             repos.music_entities.upsert_many(list(entities.values()))
 
@@ -196,6 +224,8 @@ def import_spotify_history(repos, user_id, *, filename, file_bytes, mode="replac
         except Exception:
             pass  # Preserve the original error; failed batches can be cleaned later.
         raise
+    finally:
+        summary_db.close()
 
 
 def build_import_summary(processed, skipped, total_ms, years, tracks, artists, albums, platforms):

@@ -80,6 +80,9 @@ requieren la RPC `profile_social_counts` de la migración anterior.
 
 ## Deploy
 
+See [`docs/operations.md`](docs/operations.md) for the verified Supabase state, OAuth release
+requirements, daily maintenance, integration tests and infrastructure checks still pending.
+
 Render (`render.yaml`): servicio web (gunicorn) + worker (RQ). Health checks en `/healthz` y `/readyz`.
 Ambos servicios usan `APP_ENV=production`; configurar `REDIS_URL`, `CORS_ORIGINS`, las claves
 JWT/Fernet y Supabase antes del despliegue. En producción la API no arranca sin Redis y

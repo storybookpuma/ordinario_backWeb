@@ -8,8 +8,6 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: DATABASE_PROVIDER
-        value: supabase
       - key: PYTHON_VERSION
         value: 3.11.10
   - type: worker
@@ -20,7 +18,5 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: DATABASE_PROVIDER
-        value: supabase
       - key: PYTHON_VERSION
         value: 3.11.10
