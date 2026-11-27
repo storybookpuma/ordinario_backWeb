@@ -2,6 +2,8 @@ import importlib
 import os
 import time
 import unittest
+
+import requests
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -35,17 +37,14 @@ class IdentityFlowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app_module = importlib.import_module("src.app")
-        cls.app_module.app.config["TESTING"] = True
 
     def setUp(self):
         from src.utils.cache import TimedCache
 
-        self.app = self.app_module.app
-        self.old_repos = self.app.extensions["repositories"]
-        self.old_cache = self.app.extensions["cache"]
         self.users = IdentityUsers()
         self.favorites = MagicMock()
         self.favorites.exists.return_value = False
+        self.favorites.types_for_id.return_value = ["song"]
         self.favorites.list_for_user.return_value = []
         self.ratings = MagicMock()
         self.ratings.find_user_rating.return_value = {"rating": 8}
@@ -55,13 +54,8 @@ class IdentityFlowTests(unittest.TestCase):
             users=self.users, favorites=self.favorites, ratings=self.ratings,
             reviews=self.reviews, notifications=MagicMock(), music_signals=MagicMock(),
         )
-        self.app.extensions["repositories"] = self.repos
-        self.app.extensions["cache"] = TimedCache()
+        self.app = self.app_module.create_app({"TESTING": True}, repos=self.repos, cache=TimedCache())
         self.client = self.app.test_client()
-
-    def tearDown(self):
-        self.app.extensions["repositories"] = self.old_repos
-        self.app.extensions["cache"] = self.old_cache
 
     def headers(self, identity):
         with self.app.app_context():
@@ -86,7 +80,41 @@ class IdentityFlowTests(unittest.TestCase):
         self.assertEqual(self.favorites.add_for_user.call_args.args[0], "user-1")
         response = self.client.post("/remove_favorite", json={"entityId": "track"}, headers=headers)
         self.assertEqual(response.status_code, 200)
-        self.favorites.remove_for_user.assert_called_once_with("user-1", "track")
+        self.favorites.remove_for_user.assert_called_once_with("user-1", "song", "track")
+
+    def test_adding_the_same_favorite_twice_only_records_one_signal(self):
+        self.favorites.add_for_user.side_effect = [True, False]
+        payload = {"entityType": "song", "entityId": "track"}
+        headers = self.headers("user-1")
+        first = self.client.post("/add_favorite", json=payload, headers=headers)
+        second = self.client.post("/add_favorite", json=payload, headers=headers)
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertTrue(first.json["isFavorite"])
+        self.assertTrue(second.json["isFavorite"])
+        self.repos.music_signals.create.assert_called_once()
+
+    def test_ambiguous_legacy_removal_requires_the_entity_type(self):
+        self.favorites.types_for_id.return_value = ["song", "album"]
+        headers = self.headers("user-1")
+        response = self.client.post("/remove_favorite", json={"entityId": "shared"}, headers=headers)
+        self.assertEqual(response.status_code, 409)
+        self.favorites.remove_for_user.assert_not_called()
+
+        payload = {"entityType": "album", "entityId": "shared"}
+        response = self.client.post("/remove_favorite", json=payload, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json["isFavorite"])
+        self.favorites.remove_for_user.assert_called_once_with("user-1", "album", "shared")
+
+    def test_favorite_write_survives_cache_invalidation_failure(self):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        with patch.object(self.app.extensions["cache"], "delete", side_effect=RedisConnectionError("Redis down")):
+            response = self.client.post(
+                "/add_favorite", json={"entityType": "song", "entityId": "track"}, headers=self.headers("user-1"),
+            )
+        self.assertEqual(response.status_code, 200)
+        self.favorites.add_for_user.assert_called_once()
 
     def test_spotify_token_refresh_uses_real_email_and_updates_by_id(self):
         from src import spotify_integration
@@ -115,6 +143,60 @@ class IdentityFlowTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 spotify_data.perform_spotify_sync(self.repos, "user-1")
         token.assert_called_once_with("user-1", self.users)
+
+    def test_missing_spotify_token_does_not_invalidate_songbox_session(self):
+        from src.blueprints import spotify_data
+
+        headers = self.headers("user-1")
+        with patch.object(self.app_module, "get_valid_spotify_token", return_value=None):
+            response = self.client.get("/spotify/currently_playing", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json["requires_reconnect"])
+        self.assertIsNone(response.json["item"])
+        self.assertEqual(self.client.get("/spotify/currently_playing").status_code, 401)
+
+        with patch.object(spotify_data, "get_valid_spotify_token", return_value=None):
+            response = self.client.post("/spotify/sync", headers=headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json["code"], "spotify_reconnect_required")
+
+    def test_registration_handles_unique_conflict_from_database(self):
+        response = requests.Response()
+        response.status_code = 409
+        response._content = b'{"code": "23505"}'
+        users = MagicMock()
+        users.find_by_email.return_value = None
+        users.create.side_effect = requests.HTTPError(response=response)
+
+        with patch.object(self.repos, "users", users):
+            result = self.client.post("/register", json={
+                "username": "ExistingName", "email": "new@example.com", "password": "strong-password",
+            })
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(result.json["code"], "account_exists")
+
+    def test_saving_existing_username_is_idempotent(self):
+        users = MagicMock()
+        users.find_by_identity.return_value = self.users.user
+        with patch.object(self.repos, "users", users):
+            response = self.client.post("/update_username", json={"username": "Me"}, headers=self.headers("user-1"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["username"], "Me")
+        users.update_by_id.assert_not_called()
+
+    def test_notification_counts_and_updates_only_unread_rows(self):
+        from src.repositories.supabase.notifications_repository import SupabaseNotificationsRepository
+
+        client = MagicMock()
+        client.count.return_value = 1
+        repo = SupabaseNotificationsRepository(client)
+
+        self.assertEqual(repo.unread_count("user-1"), 1)
+        client.count.assert_called_once_with("notifications", recipient_id="user-1", read_at="is.null")
+        repo.mark_read("user-1", "notice-1")
+        self.assertEqual(client.update.call_args.args[1], {
+            "recipient_id": "user-1", "id": "notice-1", "read_at": "is.null",
+        })
 
 
 if __name__ == "__main__":

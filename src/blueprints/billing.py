@@ -6,7 +6,7 @@ import requests
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from ..services.entitlements import is_plus_user, parse_datetime, plus_status
+from ..services.entitlements import parse_datetime, plus_status
 from ..utils.cache import invalidate_user_profile_caches, invalidate_user_session_caches
 from ..utils.api import internal_error, json_error
 

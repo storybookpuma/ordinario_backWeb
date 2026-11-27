@@ -3,6 +3,8 @@ import os
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
 
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
@@ -62,8 +64,10 @@ class FakeCommentsRepository:
     def find_by_id(self, comment_id):
         return self.comments.get(str(comment_id))
 
-    def find_for_entity(self, comment_id, entity_type, entity_id):
+    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False):
         c = self.comments.get(str(comment_id))
+        if c and root_only and c.get("parent_id"):
+            return None
         if c and c["entity_type"] == entity_type and c["entity_id"] == str(entity_id):
             return c
         return None
@@ -124,19 +128,17 @@ class FakeCommentsRepository:
         self.reports.append({"comment_id": str(comment_id), "reporter_id": str(reporter_id), "reason": reason})
         return {"id": "report-1"}
 
-    def update_reaction(self, comment_id, update_fields):
-        c = self.comments.get(str(comment_id))
-        if not c:
-            return None
-        add = update_fields.get("$addToSet", {})
-        pull = update_fields.get("$pull", {})
-        if add.get("liked_by"):
-            if add["liked_by"] not in c["liked_by"]:
-                c["liked_by"].append(add["liked_by"])
-        if pull.get("liked_by"):
-            c["liked_by"] = [u for u in c["liked_by"] if u != pull["liked_by"]]
-        c["likes"] = len(c["liked_by"])
-        return c
+    def set_like(self, comment_id, user_id, liked):
+        comment = self.comments[str(comment_id)]
+        liked_by = comment["liked_by"]
+        if liked == (user_id in liked_by):
+            return False
+        if liked:
+            liked_by.append(user_id)
+        else:
+            liked_by.remove(user_id)
+        comment["likes"] = len(liked_by)
+        return True
 
 
 class FakeRatingsRepository:
@@ -209,15 +211,26 @@ class CommentsTests(unittest.TestCase):
             ratings=self.ratings,
             notifications=self.notifications,
         )
-        self.app_module.app.extensions["repositories"] = self.repos
-        self.app_module.app.extensions["cache"] = self.cache
-        self.client = self.app_module.app.test_client()
-        with self.app_module.app.app_context():
+        self.app = self.app_module.create_app({"TESTING": True}, repos=self.repos, cache=self.cache)
+        self.client = self.app.test_client()
+        with self.app.app_context():
             self.alice_token = self.app_module.create_access_token(identity="alice@example.com")
             self.bob_token = self.app_module.create_access_token(identity="bob@example.com")
 
     def auth_headers(self, token):
         return {"Authorization": f"Bearer {token}"}
+
+    def test_comment_creation_survives_cache_invalidation_failure(self):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        with patch.object(self.cache, "delete_prefix", side_effect=RedisConnectionError("Redis down")):
+            response = self.client.post(
+                "/song/song-1/comments",
+                headers=self.auth_headers(self.alice_token),
+                json={"comment_text": "Saved once"},
+            )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json["comment"]["comment_text"], "Saved once")
 
     def test_create_comment(self):
         response = self.client.post(
@@ -266,6 +279,26 @@ class CommentsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.get_json()
         self.assertEqual(len(data["comments"]), 2)
+
+    def test_open_review_directly_respects_entity_roots_and_blocks(self):
+        review_id, reply_id = str(uuid4()), str(uuid4())
+        data = {"entity_type": "album", "entity_id": "album-1", "user_id": "user-2", "comment_text": "Great album"}
+        self.comments.create({**data, "id": review_id})
+        self.comments.create({**data, "id": reply_id, "parent_id": review_id})
+        self.ratings.ratings[("album", "album-1", "user-2")] = {"rating": 9}
+        headers = self.auth_headers(self.alice_token)
+        url = f"/album/album-1/comments/{review_id}"
+
+        response = self.client.get(url, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["comment"]["_id"], review_id)
+        self.assertEqual(response.json["comment"]["author_rating"], 9)
+        self.assertEqual(response.json["comment"]["reply_count"], 1)
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.assertEqual(self.client.get(f"/album/album-2/comments/{review_id}", headers=headers).status_code, 404)
+        self.assertEqual(self.client.get(f"/album/album-1/comments/{reply_id}", headers=headers).status_code, 404)
+        with patch.object(self.users, "blocked_user_ids", return_value={"user-2"}):
+            self.assertEqual(self.client.get(url, headers=headers).status_code, 404)
 
     def test_delete_comment_by_author(self):
         created = self.client.post(
@@ -317,6 +350,58 @@ class CommentsTests(unittest.TestCase):
         )
         self.assertEqual(unlike_response.status_code, 200)
         self.assertFalse(unlike_response.get_json()["liked"])
+
+    def test_explicit_like_retries_preserve_state_and_notify_once(self):
+        from src.utils.cache import mobile_entity_public_cache_key
+
+        created = self.client.post(
+            "/song/song-1/comments",
+            headers=self.auth_headers(self.alice_token),
+            json={"comment_text": "Likeable comment"},
+        )
+        comment_id = created.get_json()["comment"]["_id"]
+        path = f"/song/song-1/comments/{comment_id}/like"
+        headers = self.auth_headers(self.bob_token)
+        comments_key = "comments:song:song-1:viewer"
+        public_key = mobile_entity_public_cache_key("song", "song-1")
+        other_key = "comments:song:song-2:viewer"
+        for key in (comments_key, public_key, other_key):
+            self.cache.set(key, "cached")
+
+        for liked in (True, True, False, False):
+            response = self.client.put(path, headers=headers, json={"liked": liked})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()["liked"], liked)
+            self.assertEqual(response.get_json()["comment"]["likes"], int(liked))
+
+        self.assertEqual([row["type"] for row in self.notifications.notifications], ["comment_like"])
+        self.assertIsNone(self.cache.get(comments_key))
+        self.assertEqual(self.cache.get(public_key), "cached")
+        self.assertEqual(self.cache.get(other_key), "cached")
+
+        response = self.client.put(path, headers=headers, json={"liked": "true"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.put(path, headers=headers, json={}).status_code, 400)
+
+    def test_comment_count_invalidation_targets_the_current_entity(self):
+        from src.utils.cache import mobile_entity_public_cache_key
+
+        key = mobile_entity_public_cache_key("song", "song-1")
+        other_key = mobile_entity_public_cache_key("song", "song-2")
+        self.cache.set(key, "cached count")
+        self.cache.set(other_key, "other count")
+        headers = self.auth_headers(self.alice_token)
+        response = self.client.post("/song/song-1/comments", headers=headers, json={"comment_text": "New comment"})
+        self.assertEqual(response.status_code, 201)
+        self.assertIsNone(self.cache.get(key))
+        self.assertEqual(self.cache.get(other_key), "other count")
+
+        self.cache.set(key, "updated count")
+        comment_id = response.get_json()["comment"]["_id"]
+        response = self.client.delete(f"/song/song-1/comments/{comment_id}", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(self.cache.get(key))
+        self.assertEqual(self.cache.get(other_key), "other count")
 
     def test_cannot_report_own_comment(self):
         created = self.client.post(

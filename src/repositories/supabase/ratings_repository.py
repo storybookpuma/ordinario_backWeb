@@ -68,6 +68,15 @@ class SupabaseRatingsRepository:
         rows = self.client.select(self.table, entity_type=entity_type, entity_id=entity_id)
         return [self._to_app_rating(row) for row in rows]
 
+    def rated_entity_ids(self, entity_type, entity_ids, user_id):
+        if not entity_ids:
+            return set()
+        rows = self.client.select(
+            self.table, columns="entity_id", entity_type=entity_type,
+            user_id=str(user_id), entity_id_in=",".join(entity_ids),
+        )
+        return {row["entity_id"] for row in rows}
+
     def top_rated(self, entity_type, limit=20):
         try:
             rows = self.client.rpc("top_rated_entities", {

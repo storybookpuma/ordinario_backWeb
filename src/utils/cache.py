@@ -3,6 +3,9 @@ import logging
 import time
 import threading
 from datetime import datetime, date
+from collections.abc import Callable
+
+from redis.exceptions import RedisError
 
 try:
     import redis
@@ -10,6 +13,16 @@ except ImportError:  # pragma: no cover - optional production dependency
     redis = None
 
 logger = logging.getLogger(__name__)
+MOBILE_CACHE_VERSION = "v9"
+MOBILE_HOME_CACHE_VERSION = "v12"
+
+
+def mobile_entity_public_cache_key(entity_type, entity_id):
+    return f"mobile:entity_public:{MOBILE_CACHE_VERSION}:{entity_type}:{entity_id}"
+
+
+def mobile_home_cache_key(user_id):
+    return f"mobile:home:{MOBILE_HOME_CACHE_VERSION}:{user_id}"
 
 
 def _json_default(obj):
@@ -134,6 +147,20 @@ def create_cache(redis_url=None, default_ttl=300, require_redis=False):
     return TimedCache(default_ttl=default_ttl)
 
 
+def entity_state_cache_key(user_id: str, entity_type: str, entity_id: str) -> str:
+    return f"entity_state:v2:{user_id}:{entity_type}:{entity_id}"
+
+
+def invalidate_after_write(operation: str, *callbacks: Callable[[], None]) -> None:
+    """A cache outage must not turn an already-committed write into an HTTP error."""
+    for callback in callbacks:
+        try:
+            callback()
+        except RedisError:
+            logger.warning("Cache invalidation failed after %s", operation, exc_info=True)
+
+
+
 def invalidate_user_session_caches(cache, *, email=None, user_id=None):
     if not cache:
         return
@@ -147,7 +174,7 @@ def invalidate_user_home_caches(cache, user_id):
     """Drop per-user home payloads (/mobile/home)."""
     if not cache or not user_id:
         return
-    cache.delete_prefix(f"mobile:home:v9:{user_id}")
+    cache.delete(mobile_home_cache_key(user_id))
 
 
 def invalidate_user_profile_caches(cache, user_id):

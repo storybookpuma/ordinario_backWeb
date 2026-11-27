@@ -76,8 +76,9 @@ class SupabaseUsersRepository:
             "username": user["username"],
             "email": user["email"],
             "password_hash": user["password"],
-            "profile_picture": user.get("profile_picture") or None,
         }
+        if user.get("profile_picture"):
+            payload["profile_picture"] = user["profile_picture"]
         created_user = self.client.insert_one(self.table, payload)
         return InsertOneResult(created_user["id"] if created_user else None)
 
@@ -215,7 +216,7 @@ class SupabaseUsersRepository:
             "password": user.get("password_hash"),
             "profile_picture": user.get("profile_picture", ""),
             "favorites": [],
-            "followers": self._followers_for_user(user_id) if include_social else [],
+            "followers": self.list_follower_ids(user_id) if include_social else [],
             "following": self._following_for_user(user_id) if include_social else [],
             "spotify_access_token": user.get("spotify_access_token"),
             "spotify_refresh_token": user.get("spotify_refresh_token"),
@@ -301,7 +302,7 @@ class SupabaseUsersRepository:
             ids.update(str(row["blocker_id"]) for row in blocked_by if row.get("blocker_id"))
         return ids
 
-    def _followers_for_user(self, user_id):
+    def list_follower_ids(self, user_id):
         rows = self.client.select(self.follows_table, following_id=str(user_id), columns="follower_id")
         return [row["follower_id"] for row in rows]
 

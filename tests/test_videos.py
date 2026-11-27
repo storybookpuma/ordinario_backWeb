@@ -1,6 +1,7 @@
 import importlib
 import os
 import unittest
+from unittest.mock import patch
 
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
@@ -36,38 +37,29 @@ class VideosTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app_module = importlib.import_module("src.app")
-        cls.app_module.app.config["TESTING"] = True
 
     def setUp(self):
-        self.client = self.app_module.app.test_client()
-        self.app_module.app.extensions["cache"].clear()
-        with self.app_module.app.app_context():
+        app = self.app_module.create_app({"TESTING": True, "REDIS_URL": None})
+        self.client = app.test_client()
+        with app.app_context():
             self.token = self.app_module.create_access_token(identity="viewer@example.com")
 
     def auth_headers(self):
         return {"Authorization": f"Bearer {self.token}"}
 
     def test_videos_returns_empty_without_youtube_key(self):
-        original_key = self.app_module.YOUTUBE_API_KEY
-        self.app_module.YOUTUBE_API_KEY = None
-        try:
+        with patch.dict(os.environ, {"YOUTUBE_API_KEY": ""}):
             response = self.client.get("/videos", headers=self.auth_headers())
-        finally:
-            self.app_module.YOUTUBE_API_KEY = original_key
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {"videos": []})
 
     def test_videos_formats_youtube_response(self):
-        original_key = self.app_module.YOUTUBE_API_KEY
-        original_get = self.app_module.requests.get
-        self.app_module.YOUTUBE_API_KEY = "youtube-key"
-        self.app_module.requests.get = lambda *_args, **_kwargs: FakeResponse()
-        try:
+        with (
+            patch.dict(os.environ, {"YOUTUBE_API_KEY": "youtube-key"}),
+            patch("src.blueprints.videos.requests.get", return_value=FakeResponse()),
+        ):
             response = self.client.get("/videos", headers=self.auth_headers())
-        finally:
-            self.app_module.YOUTUBE_API_KEY = original_key
-            self.app_module.requests.get = original_get
 
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()

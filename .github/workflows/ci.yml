@@ -28,8 +28,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt ruff==0.17.1 pip-audit==2.10.1
 
-      - name: Catch undefined names
-        run: ruff check --select F821,F822,F823 src tests scripts
+      - name: Check undefined names and unused imports and variables
+        run: ruff check --select F401,F821,F822,F823,F841 src tests scripts
 
       - name: Audit pinned runtime dependencies
         run: pip-audit --disable-pip --no-deps -r requirements.txt

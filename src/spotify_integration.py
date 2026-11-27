@@ -1,15 +1,26 @@
 # spotify_integration.py
 
 import os
+from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyOAuth
 import time
 import logging
-from flask import current_app
+from flask import current_app, request
 
 from .security import decrypt_token, encrypt_token
 
 
 logger = logging.getLogger(__name__)
+
+
+def get_spotify_redirect_uri():
+    configured = os.getenv("SPOTIFY_REDIRECT_URI")
+    if configured:
+        return configured
+    if current_app.config["IS_PRODUCTION"]:
+        raise RuntimeError("SPOTIFY_REDIRECT_URI is required in production")
+    return f"{request.host_url.rstrip('/')}/callback"
+
 
 def create_spotify_oauth(user_email, redirect_uri=None):
     client_id = os.getenv("SPOTIFY_CLIENT_ID")
@@ -26,7 +37,7 @@ def create_spotify_oauth(user_email, redirect_uri=None):
         client_secret=client_secret,
         redirect_uri=redirect_uri,
         scope="user-read-email user-read-private user-top-read user-read-recently-played user-read-currently-playing user-read-playback-state user-library-read user-follow-read",
-        cache_path=None
+        cache_handler=MemoryCacheHandler(),
     )
 
 def get_valid_spotify_token(user_identity, users_repository):
@@ -43,7 +54,6 @@ def get_valid_spotify_token(user_identity, users_repository):
         }
 
         if not token_info['access_token']:
-            logger.error("Spotify access token not found for user.")
             return None
 
         if not token_info['expires_at'] or token_info['expires_at'] - int(time.time()) < 60:

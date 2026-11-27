@@ -21,24 +21,40 @@ class SupabaseFavoritesRepository:
             grouped.setdefault(str(row.get("user_id")), []).append(self._to_app_favorite(row))
         return grouped
 
-    def exists(self, user, entity_id):
+    def exists(self, user, entity_type, entity_id):
         if not user:
             return False
+        return self.client.select_one(
+            self.table, user_id=user["_id"], entity_type=entity_type, entity_id=entity_id,
+        ) is not None
 
-        return self.client.select_one(self.table, user_id=user["_id"], entity_id=entity_id) is not None
+    def types_for_id(self, user_id, entity_id):
+        rows = self.client.select(
+            self.table, user_id=str(user_id), entity_id=entity_id, columns="entity_type", limit=2,
+        )
+        return [row["entity_type"] for row in rows]
 
     def add_for_user(self, user_id, favorite):
-        return self.client.insert_one(self.table, {
-            "user_id": str(user_id),
-            "entity_type": favorite["entityType"],
-            "entity_id": favorite["entityId"],
-            "name": favorite.get("name"),
-            "image": favorite.get("image"),
-            "artist": favorite.get("artist"),
-        })
+        rows = self.client.upsert_many(
+            self.table,
+            [{
+                "user_id": str(user_id),
+                "entity_type": favorite["entityType"],
+                "entity_id": favorite["entityId"],
+                "name": favorite.get("name"),
+                "image": favorite.get("image"),
+                "artist": favorite.get("artist"),
+            }],
+            on_conflict="user_id,entity_type,entity_id",
+            ignore_duplicates=True,
+            returning=True,
+        )
+        return bool(rows)
 
-    def remove_for_user(self, user_id, entity_id):
-        return self.client.delete(self.table, user_id=str(user_id), entity_id=entity_id)
+    def remove_for_user(self, user_id, entity_type, entity_id):
+        return bool(self.client.delete(
+            self.table, user_id=str(user_id), entity_type=entity_type, entity_id=entity_id, returning=True,
+        ))
 
     def _to_app_favorite(self, favorite):
         return {

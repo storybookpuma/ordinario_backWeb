@@ -32,13 +32,11 @@ class SupabaseCommentsRepository:
             return None
         return self._to_app_comments([row])[0]
 
-    def find_for_entity(self, comment_id, entity_type, entity_id):
-        row = self.client.select_one(
-            self.comments_table,
-            id=str(comment_id),
-            entity_type=entity_type,
-            entity_id=str(entity_id),
-        )
+    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False):
+        filters = {"id": str(comment_id), "entity_type": entity_type, "entity_id": str(entity_id)}
+        if root_only:
+            filters["parent_id"] = "is.null"
+        row = self.client.select_one(self.comments_table, **filters)
         if not row:
             return None
         return self._to_app_comments([row])[0]
@@ -152,31 +150,22 @@ class SupabaseCommentsRepository:
             result[parent_id] = result.get(parent_id, 0) + 1
         return result
 
-    def update_reaction(self, comment_id, update_fields):
-        add_fields = update_fields.get("$addToSet", {})
-        pull_fields = update_fields.get("$pull", {})
+    def set_like(self, comment_id, user_id, liked):
+        filters = {"comment_id": str(comment_id), "user_id": str(user_id)}
+        if not liked:
+            return bool(self.client.delete(self.reactions_table, returning=True, reaction="like", **filters))
 
-        if add_fields.get("liked_by"):
-            return self._set_reaction(comment_id, add_fields["liked_by"], "like")
-        if pull_fields.get("liked_by"):
-            return self._delete_reaction(comment_id, pull_fields["liked_by"])
-
-        raise NotImplementedError(f"Unsupported comment reaction update: {update_fields}")
-
-    def _set_reaction(self, comment_id, user_id, reaction):
-        self._delete_reaction(comment_id, user_id)
-        return self.client.insert_one(self.reactions_table, {
-            "comment_id": str(comment_id),
-            "user_id": str(user_id),
-            "reaction": reaction,
-        })
-
-    def _delete_reaction(self, comment_id, user_id):
-        return self.client.delete(
+        inserted = self.client.upsert_many(
             self.reactions_table,
-            comment_id=str(comment_id),
-            user_id=str(user_id),
+            [{**filters, "reaction": "like"}],
+            on_conflict="comment_id,user_id",
+            returning=True,
+            ignore_duplicates=True,
         )
+        if inserted:
+            return True
+        # Older data can contain a dislike in the same unique slot.
+        return bool(self.client.update(self.reactions_table, {**filters, "reaction": "dislike"}, {"reaction": "like"}))
 
     def _to_app_comments(self, comments):
         if not comments:

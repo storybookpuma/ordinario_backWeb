@@ -8,7 +8,7 @@ import uuid
 
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
-from ..utils.api import get_int_arg, internal_error, rate_limit
+from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
 from ..utils.cache import invalidate_user_profile_caches
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
@@ -336,7 +336,7 @@ def spotify_sync():
 
         access_token = get_valid_spotify_token(user_identity, repos.users)
         if not access_token:
-            return jsonify({"message": "Por favor, reconecta Spotify."}), 401
+            return json_error("Por favor, reconecta Spotify.", 409, code="spotify_reconnect_required")
 
         job = _enqueue_spotify_sync(user, user_identity, force=force)
         if job:
@@ -346,10 +346,12 @@ def spotify_sync():
         return jsonify(result), 200
 
     except spotipy.exceptions.SpotifyException as error:
+        if error.http_status in (401, 403):
+            return json_error("Por favor, reconecta Spotify.", 409, code="spotify_reconnect_required")
         logger.exception("Spotify sync failed")
         return jsonify({"message": error.msg or "Spotify sync failed."}), error.http_status or 500
     except PermissionError as error:
-        return jsonify({"message": str(error)}), 401
+        return json_error(str(error), 409, code="spotify_reconnect_required")
     except ValueError as error:
         return jsonify({"message": str(error)}), 404
     except Exception:

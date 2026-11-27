@@ -63,8 +63,9 @@ ALLOWED_FILTER_SUFFIXES = ("_ilike", "_in", "_lt", "_lte", "_gt", "_gte")
 
 
 class SupabaseRestClient:
-    def __init__(self, url, service_role_key):
+    def __init__(self, url, service_role_key, public_url=None):
         self.base_url = f"{url.rstrip('/')}/rest/v1"
+        self.public_url = (public_url or url).rstrip("/")
         self.headers = {
             "apikey": service_role_key,
             "Authorization": f"Bearer {service_role_key}",
@@ -125,11 +126,12 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.json() if returning else []
 
-    def upsert_many(self, table, payloads, *, on_conflict, returning=False):
+    def upsert_many(self, table, payloads, *, on_conflict, returning=False, ignore_duplicates=False):
         self._validate_table(table)
         if not payloads:
             return []
-        prefer = "resolution=merge-duplicates"
+        mode = "ignore-duplicates" if ignore_duplicates else "merge-duplicates"
+        prefer = f"resolution={mode}"
         prefer = f"{prefer},return=representation" if returning else f"{prefer},return=minimal"
         response = self.session.post(
             f"{self.base_url}/{table}",
@@ -154,16 +156,16 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.json()
 
-    def delete(self, table, **filters):
+    def delete(self, table, *, returning=False, **filters):
         self._validate_table(table)
         response = self.session.delete(
             f"{self.base_url}/{table}",
-            headers=self.headers,
+            headers={**self.headers, "Prefer": "return=representation"} if returning else self.headers,
             params=self._eq_filters(filters),
             timeout=30,
         )
         response.raise_for_status()
-        return response.text
+        return response.json() if returning else response.text
 
     def delete_where(self, table, filters):
         self._validate_table(table)
@@ -178,18 +180,14 @@ class SupabaseRestClient:
 
     def count(self, table, **filters):
         self._validate_table(table)
-        response = self.session.get(
+        response = self.session.head(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "count=exact"},
-            params={**self._eq_filters(filters), "select": "*"},
+            params=self._eq_filters(filters),
             timeout=30,
         )
         response.raise_for_status()
-        content_range = response.headers.get("Content-Range", "")
-        try:
-            return int(content_range.rsplit("/", 1)[1])
-        except (IndexError, TypeError, ValueError):
-            return len(response.json())
+        return int(response.headers["Content-Range"].rsplit("/", 1)[1])
 
     def upload_storage(self, bucket, path, file_bytes, content_type="application/octet-stream"):
         storage_url = f"{self.base_url.replace('/rest/v1', '')}/storage/v1/object/{bucket}/{path}"
@@ -272,8 +270,7 @@ class SupabaseRestClient:
         return response.json()
 
     def public_storage_url(self, bucket, path):
-        base = self.base_url.replace("/rest/v1", "")
-        return f"{base}/storage/v1/object/public/{bucket}/{path}"
+        return f"{self.public_url}/storage/v1/object/public/{bucket}/{path}"
 
     def rpc(self, function_name, payload):
         if function_name not in ALLOWED_RPCS:
@@ -333,4 +330,4 @@ def create_supabase_client(app):
             "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when using Supabase."
         )
 
-    return SupabaseRestClient(url, service_role_key)
+    return SupabaseRestClient(url, service_role_key, app.config.get("SUPABASE_PUBLIC_URL"))

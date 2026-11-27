@@ -12,13 +12,16 @@ _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_MAX_KEYS = 10000
 
 
-def json_error(message, status_code=400, *, code=None):
+def json_error(message, status_code=400, *, code=None, errors=None, **details):
     payload = {
         "message": message,
         "request_id": getattr(g, "request_id", None),
     }
     if code:
         payload["code"] = code
+    if errors is not None:
+        payload["errors"] = errors
+    payload.update(details)
     return jsonify(payload), status_code
 
 

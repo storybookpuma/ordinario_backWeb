@@ -2,6 +2,7 @@ import importlib
 import os
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
@@ -105,8 +106,8 @@ class ProfileFeatureTests(unittest.TestCase):
         cls.app_module.app.config["TESTING"] = True
 
     def setUp(self):
-        self.app_module.users_repository = FakeUsersRepository()
-        self.app_module.favorites_repository = FakeFavoritesRepository()
+        users = FakeUsersRepository()
+        favorites = FakeFavoritesRepository()
         rating_rows = [
             {"entity_type": "song", "entity_id": "s1", "user_id": "me", "rating": 9, "name": "Good Days", "artist": "SZA", "created_at": "2026-05-10T12:00:00+00:00"},
             {"entity_type": "album", "entity_id": "al1", "user_id": "me", "rating": 8, "name": "CTRL", "artist": "SZA", "created_at": "2026-05-11T12:00:00+00:00"},
@@ -124,15 +125,19 @@ class ProfileFeatureTests(unittest.TestCase):
             {"entity_type": "album", "entity_id": "al13", "user_id": "me", "rating": 8, "name": "Igor", "artist": "Tyler, The Creator", "created_at": "2026-05-31T12:00:00+00:00"},
         ]
         fake_client = FakeSupabaseClient({"ratings": rating_rows, "favorites": []})
-        self.app_module.ratings_repository = FakeRatingsRepository(rating_rows)
-        self.app_module.repositories = SimpleNamespace(
-            ratings=SimpleNamespace(client=fake_client),
-            favorites=SimpleNamespace(client=fake_client),
+        ratings = FakeRatingsRepository(rating_rows)
+        ratings.client = fake_client
+        favorites.client = fake_client
+        repos = SimpleNamespace(
+            users=users,
+            ratings=ratings,
+            favorites=favorites,
             comments=SimpleNamespace(client=fake_client),
             spotify_import_batches=FakeSpotifyImportBatchesRepository(),
         )
-        self.client = self.app_module.app.test_client()
-        with self.app_module.app.app_context():
+        self.app = self.app_module.create_app({"TESTING": True, "REDIS_URL": None}, repos=repos)
+        self.client = self.app.test_client()
+        with self.app.app_context():
             self.token = self.app_module.create_access_token(identity="me@example.com")
 
     def auth_headers(self):
@@ -157,10 +162,11 @@ class ProfileFeatureTests(unittest.TestCase):
         self.assertEqual(payload["sharedItems"][0]["name"], "SZA")
 
     def test_currently_playing_returns_track(self):
-        self.app_module.get_valid_spotify_token = lambda *_args: "spotify-token"
-        self.app_module.spotipy.Spotify = FakeSpotify
-
-        response = self.client.get("/spotify/currently_playing", headers=self.auth_headers())
+        with (
+            patch.object(self.app_module, "get_valid_spotify_token", return_value="spotify-token"),
+            patch.object(self.app_module.spotipy, "Spotify", FakeSpotify),
+        ):
+            response = self.client.get("/spotify/currently_playing", headers=self.auth_headers())
 
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()

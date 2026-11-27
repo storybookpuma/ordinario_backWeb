@@ -1,9 +1,12 @@
-from flask import Flask, request, jsonify, redirect, g
+from flask import Blueprint, Flask, current_app, request, jsonify, redirect, g
+from werkzeug.local import LocalProxy
+from functools import lru_cache
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import datetime, timezone, timedelta
 from flask_jwt_extended import JWTManager, create_access_token, get_jwt, get_jwt_identity, jwt_required
 from marshmallow import Schema, fields, ValidationError
 from dotenv import load_dotenv
+from redis.exceptions import RedisError
 from urllib.parse import urlencode
 from collections import Counter
 import uuid
@@ -13,17 +16,16 @@ import secrets
 
 load_dotenv()
 
-from .spotify_integration import create_spotify_oauth, get_valid_spotify_token
-from .config import Config
+from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri, get_valid_spotify_token
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit
 from .utils.perf import now_ms, elapsed_ms, log_perf
 from .utils.cache import create_cache, invalidate_user_session_caches
+from .utils.session import get_session_user
 from .serializers import serialize_current_user, serialize_public_profile
 from .security import encrypt_token
 from flask_cors import CORS
 import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
 import requests
 import os
 import logging
@@ -35,31 +37,14 @@ except ImportError:  # pragma: no cover - optional in local dev
     sentry_sdk = None
     FlaskIntegration = None
 
-app = Flask(__name__)
-
-app.config.from_object(Config)
-app.secret_key = app.config["SECRET_KEY"]
-
-# Configurar logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-if os.getenv("SENTRY_DSN") and sentry_sdk and FlaskIntegration:
-    sentry_sdk.init(
-        dsn=os.getenv("SENTRY_DSN"),
-        integrations=[FlaskIntegration()],
-        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.05")),
-        environment=os.getenv("ENVIRONMENT", "production"),
-    )
-
-
-def get_spotify_redirect_uri():
-    configured = os.getenv("SPOTIFY_REDIRECT_URI")
-    if configured:
-        return configured
-    if app.config["IS_PRODUCTION"]:
-        raise RuntimeError("SPOTIFY_REDIRECT_URI is required in production")
-    return f"{request.host_url.rstrip('/')}/callback"
+core = Blueprint("core", __name__)
+jwt = JWTManager()
+repositories = LocalProxy(lambda: current_app.extensions["repositories"])
+users_repository = LocalProxy(lambda: repositories.users)
+comments_repository = LocalProxy(lambda: repositories.comments)
+favorites_repository = LocalProxy(lambda: repositories.favorites)
+ratings_repository = LocalProxy(lambda: repositories.ratings)
 
 
 def is_allowed_frontend_return_url(return_url):
@@ -68,13 +53,13 @@ def is_allowed_frontend_return_url(return_url):
 
     if return_url.startswith("frontsb://"):
         return True
-    if not app.config["IS_PRODUCTION"] and return_url.startswith(("exp://", "exps://")):
+    if not current_app.config["IS_PRODUCTION"] and return_url.startswith(("exp://", "exps://")):
         return True
     return False
 
 
 def build_frontend_redirect_url(return_url, params):
-    base_url = return_url if is_allowed_frontend_return_url(return_url) else app.config["FRONTEND_DEEP_LINK"]
+    base_url = return_url if is_allowed_frontend_return_url(return_url) else current_app.config["FRONTEND_DEEP_LINK"]
     separator = "&" if "?" in base_url else "?"
     return f"{base_url}{separator}{urlencode(params)}"
 
@@ -90,10 +75,10 @@ def validate_password_strength(password):
 
 def create_spotify_exchange_code(user_id, verifier_hash):
     code = secrets.token_urlsafe(32)
-    app.extensions["spotify_auth_codes"].set(
+    current_app.extensions["spotify_auth_codes"].set(
         f"oauth:exchange:{code}",
         {"user_id": str(user_id), "verifier_hash": verifier_hash},
-        ttl=app.config["SPOTIFY_EXCHANGE_CODE_MINUTES"] * 60,
+        ttl=current_app.config["SPOTIFY_EXCHANGE_CODE_MINUTES"] * 60,
     )
     return code
 
@@ -121,23 +106,24 @@ def favorite_key(item):
     return f"{item.get('entityType')}:{item.get('entityId')}"
 
 
-# Leer la clave de API desde las variables de entorno
-YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
+@jwt.unauthorized_loader
+def handle_missing_session(_reason):
+    return json_error("Inicia sesión para continuar.", 401, code="session_required")
 
-# Inicializar JWT y repositorios
-repositories = create_repositories(app)
-users_repository = repositories.users
-comments_repository = repositories.comments
-favorites_repository = repositories.favorites
-ratings_repository = repositories.ratings
 
-# Exponer repositorios y cache a blueprints vía extensions
-app.extensions = getattr(app, "extensions", {})
-app.extensions["repositories"] = repositories
-app.extensions["cache"] = create_cache(app.config.get("REDIS_URL"), default_ttl=300, require_redis=app.config["IS_PRODUCTION"])
-app.extensions["spotify_auth_codes"] = app.extensions["cache"]
+@jwt.invalid_token_loader
+def handle_invalid_session(_reason):
+    return json_error("La sesión no es válida.", 401, code="session_invalid")
 
-jwt = JWTManager(app)
+
+@jwt.expired_token_loader
+def handle_expired_session(_header, _payload):
+    return json_error("La sesión expiró.", 401, code="session_expired")
+
+
+@jwt.revoked_token_loader
+def handle_revoked_session(_header, _payload):
+    return json_error("La sesión ya se cerró.", 401, code="session_revoked")
 
 
 @jwt.token_in_blocklist_loader
@@ -145,23 +131,14 @@ def check_if_token_revoked(jwt_header, jwt_payload):
     jti = jwt_payload.get("jti")
     if not jti:
         return False
-    cache = app.extensions.get("cache")
+    cache = current_app.extensions.get("cache")
     if not cache:
-        if app.config["IS_PRODUCTION"]:
+        if current_app.config["IS_PRODUCTION"]:
             raise RuntimeError("JWT revocation store is unavailable")
         return False
     return cache.get(f"jwt:blocklist:{jti}") is not None
 
 
-if app.config["CORS_ORIGINS"]:
-    CORS(app, origins=app.config["CORS_ORIGINS"])
-elif not app.config["IS_PRODUCTION"]:
-    CORS(app)
-else:
-    raise RuntimeError("CORS_ORIGINS is required in production but was not provided.")
-
-
-@app.before_request
 def assign_request_id():
     g.request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     g.request_started_at = now_ms()
@@ -169,7 +146,6 @@ def assign_request_id():
     g.supabase_duration_ms = 0.0
 
 
-@app.after_request
 def add_request_id_header(response):
     response.headers["X-Request-ID"] = getattr(g, "request_id", "")
     duration = elapsed_ms(getattr(g, "request_started_at", now_ms()))
@@ -181,26 +157,22 @@ def add_request_id_header(response):
     return response
 
 
-@app.errorhandler(ValidationError)
 def handle_validation_error(e):
-    return jsonify({"message": "Datos inválidos.", "errors": e.messages, "request_id": getattr(g, "request_id", None)}), 400
+    return json_error("Datos inválidos.", 400, code="validation_error", errors=e.messages)
 
 
-@app.errorhandler(404)
 def handle_not_found(_error):
     return json_error("Ruta no encontrada.", 404, code="not_found")
 
 
-@app.errorhandler(500)
+def handle_cache_unavailable(error):
+    logger.warning("Redis unavailable", exc_info=error)
+    return json_error("Servicio temporalmente no disponible.", 503, code="redis_unavailable")
+
+
 def handle_unexpected_error(error):
     logger.exception("Unhandled server error", exc_info=error)
     return internal_error()
-
-if app.config["CREATE_DB_INDEXES"]:
-    ratings_repository.ensure_indexes()
-    repositories.reviews.ensure_indexes()
-    repositories.music_signals.ensure_indexes()
-
 
 # Extensiones permitidas
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
@@ -222,53 +194,8 @@ def has_valid_image_signature(extension, file_bytes):
     return any(file_bytes.startswith(signature) for signature in signatures)
 
 
-def resolve_profile_entity_id(entity_id):
-    return users_repository.get_profile_entity_id(entity_id)
-
-
-def get_current_session_user():
-    identity = get_jwt_identity()
-    cache_key = f"session_user:{identity}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return cached
-    user = users_repository.find_session_by_identity(identity)
-    if user:
-        app.extensions["cache"].set(cache_key, user, ttl=60)
-    return user
-
-
-def get_current_basic_user():
-    identity = get_jwt_identity()
-    cache_key = f"basic_user:{identity}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return cached
-    user = users_repository.find_basic_by_identity(identity)
-    if user:
-        app.extensions["cache"].set(cache_key, user, ttl=60)
-    return user
-
-
-def user_entity_state(user, entity_type, entity_id):
-    if not user or not entity_id:
-        return {"userRating": 0, "isFavorite": False}
-    user_id = user.get("_id") or user.get("id")
-    cache_key = f"entity_state:{user_id}:{entity_type}:{entity_id}"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return cached
-    rating = ratings_repository.find_user_rating(entity_type, entity_id, user_id)
-    state = {
-        "userRating": rating.get("rating", 0) if rating else 0,
-        "isFavorite": favorites_repository.exists(user, entity_id),
-    }
-    app.extensions["cache"].set(cache_key, state, ttl=90)
-    return state
-
-
 def invalidate_user_cache(email=None, user_id=None):
-    cache = app.extensions.get("cache")
+    cache = current_app.extensions.get("cache")
     if not cache:
         return
     invalidate_user_session_caches(cache, email=email, user_id=user_id)
@@ -277,17 +204,9 @@ def invalidate_user_cache(email=None, user_id=None):
 
 
 # Registrar blueprints
-from .blueprints import billing, comments, favorites, mobile, notifications, ratings, reviews, social, spotify_data
+from .blueprints import activity, billing, comments, favorites, mobile, notifications, ratings, reviews, search, social, spotify_data, spotify_link, videos
 
-app.register_blueprint(billing.bp)
-app.register_blueprint(comments.bp)
-app.register_blueprint(favorites.bp)
-app.register_blueprint(mobile.bp)
-app.register_blueprint(notifications.bp)
-app.register_blueprint(ratings.bp)
-app.register_blueprint(reviews.bp)
-app.register_blueprint(social.bp)
-app.register_blueprint(spotify_data.bp)
+
 
 
 # Validación de datos de usuario con Marshmallow
@@ -299,34 +218,55 @@ class UserSchema(Schema):
 user_schema = UserSchema()
 
 
-@app.route('/healthz', methods=['GET'])
+@core.route('/healthz', methods=['GET'])
 def healthz():
     return jsonify({"status": "ok", "request_id": getattr(g, "request_id", None)}), 200
 
 
-@app.route('/readyz', methods=['GET'])
+@core.route('/readyz', methods=['GET'])
 def readyz():
+    dependencies = {"database": "ok", "redis": "not_configured"}
     try:
         users_repository.client.select("app_users", limit=1, columns="id")
-        if app.config["IS_PRODUCTION"]:
-            cache = app.extensions["cache"]
-            if not hasattr(cache, "client"):
-                raise RuntimeError("Distributed cache is unavailable")
-            cache.client.ping()
-        return jsonify({
-            "status": "ready",
-            "database_provider": "supabase",
-            "request_id": getattr(g, "request_id", None),
-        }), 200
     except Exception:
-        logger.exception("Readiness check failed")
-        return json_error("El servicio no está listo.", 503, code="not_ready")
+        logger.exception("Database readiness check failed")
+        dependencies["database"] = "unavailable"
+
+    if current_app.config["REDIS_URL"] or current_app.config["IS_PRODUCTION"]:
+        try:
+            cache = current_app.extensions["cache"]
+            if not hasattr(cache, "client") or not cache.client.ping():
+                raise RuntimeError("Distributed cache is unavailable")
+            dependencies["redis"] = "ok"
+        except Exception:
+            logger.exception("Redis readiness check failed")
+            dependencies["redis"] = "unavailable"
+
+    if "unavailable" in dependencies.values():
+        return json_error("El servicio no está listo.", 503, code="not_ready", dependencies=dependencies)
+
+    return jsonify({
+        "status": "ready",
+        "database_provider": "supabase",
+        "dependencies": dependencies,
+        "request_id": getattr(g, "request_id", None),
+    }), 200
 
 
 # ------------------------------ Rutas de Usuario ----------------------------------
 
+def _is_unique_violation(error):
+    response = error.response
+    if response is None or response.status_code != 409:
+        return False
+    try:
+        return response.json().get("code") == "23505"
+    except ValueError:
+        return False
+
+
 # Endpoint para registro
-@app.route('/register', methods=['POST'])
+@core.route('/register', methods=['POST'])
 @rate_limit(8)
 def register():
     data = get_json_body()
@@ -350,7 +290,12 @@ def register():
         'profile_picture': None,
         'favorites': []
     }
-    created_user = users_repository.create(user)
+    try:
+        created_user = users_repository.create(user)
+    except requests.HTTPError as error:
+        if _is_unique_violation(error):
+            return json_error("El nombre de usuario o el correo ya está en uso.", 409, code="account_exists")
+        raise
     if getattr(created_user, 'inserted_id', None):
         user['_id'] = created_user.inserted_id
 
@@ -358,13 +303,12 @@ def register():
     access_token = create_session_token(user['_id'])
     user_data = serialize_current_user(user)
 
-    # Redirigir al flujo de autenticación de Spotify
     response = jsonify({'jwt': access_token, 'user': user_data})
     response.status_code = 201
     return response
 
 # Endpoint para inicio de sesión
-@app.route('/login', methods=['POST'])
+@core.route('/login', methods=['POST'])
 @rate_limit(10)
 def login():
     try:
@@ -395,7 +339,7 @@ def login():
         return internal_error("Error al iniciar sesión.")
 
 # Endpoint para iniciar la autenticación con Spotify
-@app.route('/auth/spotify/start', methods=['POST'])
+@core.route('/auth/spotify/start', methods=['POST'])
 @jwt_required()
 @rate_limit(20)
 def auth_spotify():
@@ -410,10 +354,10 @@ def auth_spotify():
         verifier = secrets.token_urlsafe(32)
         sp_oauth = create_spotify_oauth(user["email"], get_spotify_redirect_uri())
         auth_url = sp_oauth.get_authorize_url(state=state)
-        app.extensions["spotify_auth_codes"].set(f"oauth:state:{state}", {
+        current_app.extensions["spotify_auth_codes"].set(f"oauth:state:{state}", {
             "user_id": str(user["_id"]), "return_url": return_url,
             "verifier_hash": hashlib.sha256(verifier.encode()).hexdigest(),
-        }, ttl=app.config["SPOTIFY_STATE_MAX_AGE_SECONDS"])
+        }, ttl=current_app.config["SPOTIFY_STATE_MAX_AGE_SECONDS"])
         return jsonify({"authUrl": auth_url, "exchangeVerifier": verifier})
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
@@ -422,17 +366,21 @@ def auth_spotify():
         return jsonify({"error": "Spotify no está disponible en este momento."}), 503
 
 # Endpoint para manejar el callback de Spotify
-@app.route('/callback')
+@core.route('/callback')
 def spotify_callback():
     code = request.args.get('code')
     state = request.args.get('state')
 
-    if not code or not state:
+    if not state or (not code and not request.args.get('error')):
         return jsonify({"error": "Faltan los parámetros 'code' o 'state'."}), 400
 
-    payload = app.extensions["spotify_auth_codes"].pop(f"oauth:state:{state}")
+    payload = current_app.extensions["spotify_auth_codes"].pop(f"oauth:state:{state}")
     if not payload:
         return json_error("Invalid or expired Spotify state.", 400)
+    if payload.get("link_key"):
+        return spotify_link.complete_browser_link(payload["link_key"], payload["redirect_uri"], code)
+    if not code:
+        return jsonify({"error": "Falta el parámetro 'code'."}), 400
     user = users_repository.find_basic_by_id(payload["user_id"])
     if not user:
         return json_error("Usuario no encontrado.", 404)
@@ -447,8 +395,8 @@ def spotify_callback():
         users_repository.update_by_id(
             user["_id"],
             {'$set': {
-                'spotify_access_token': encrypt_token(app, token_info['access_token']),
-                'spotify_refresh_token': encrypt_token(app, token_info.get('refresh_token')),
+                'spotify_access_token': encrypt_token(current_app, token_info['access_token']),
+                'spotify_refresh_token': encrypt_token(current_app, token_info.get('refresh_token')),
                 'spotify_token_expires_at': token_info['expires_at']
             }}
         )
@@ -465,14 +413,14 @@ def spotify_callback():
         return jsonify({"error": "No se pudo completar la conexión con Spotify."}), 400
 
 
-@app.route('/auth/spotify/exchange', methods=['POST'])
+@core.route('/auth/spotify/exchange', methods=['POST'])
 @rate_limit(20)
 def exchange_spotify_auth_code():
     try:
         data = get_json_body()
         code = get_string_field(data, 'code', max_length=120)
         verifier = get_string_field(data, 'verifier', max_length=120)
-        payload = app.extensions["spotify_auth_codes"].pop(f"oauth:exchange:{code}")
+        payload = current_app.extensions["spotify_auth_codes"].pop(f"oauth:exchange:{code}")
         if not payload:
             return jsonify({"message": "Código de autenticación inválido o expirado."}), 400
 
@@ -501,7 +449,7 @@ CONTENT_TYPE_MAP = {
 BUCKET_PROFILE_PICTURES = os.getenv("SUPABASE_BUCKET_PROFILE_PICTURES", "profile-pictures")
 
 
-@app.route('/update_profile_picture', methods=['POST'])
+@core.route('/update_profile_picture', methods=['POST'])
 @jwt_required()
 @rate_limit(20)
 def update_profile_picture():
@@ -515,13 +463,13 @@ def update_profile_picture():
         user_identity = get_jwt_identity()
         filename = f"user_{uuid.uuid4().hex}.{extension}"
 
-        supabase = app.extensions.get("supabase")
+        supabase = current_app.extensions.get("supabase")
         if not supabase:
             return internal_error("Storage no disponible.")
 
         try:
-            file_bytes = file.read(app.config["PROFILE_IMAGE_MAX_BYTES"] + 1)
-            if len(file_bytes) > app.config["PROFILE_IMAGE_MAX_BYTES"]:
+            file_bytes = file.read(current_app.config["PROFILE_IMAGE_MAX_BYTES"] + 1)
+            if len(file_bytes) > current_app.config["PROFILE_IMAGE_MAX_BYTES"]:
                 return jsonify({'message': 'La imagen debe pesar máximo 5 MB.'}), 413
             if not has_valid_image_signature(extension, file_bytes):
                 return jsonify({'message': 'El archivo no parece ser una imagen válida.'}), 400
@@ -560,30 +508,33 @@ def update_profile_picture():
     else:
         return jsonify({'message': 'Tipos de archivo permitidos: png, jpg, jpeg, gif'}), 400
     
-@app.route('/update_username', methods=['POST'])
+@core.route('/update_username', methods=['POST'])
 @jwt_required()
 @rate_limit(20)
 def update_username():
     data = get_json_body()
     new_username = get_string_field(data, 'username', max_length=40)
-    # Verificar si el nombre de usuario ya existe
-    existing_user = users_repository.find_by_username(new_username)
-    if existing_user:
-        return jsonify({'message': 'El nombre de usuario ya está en uso'}), 400
-    user_identity = get_jwt_identity()
-    user = users_repository.find_by_identity(user_identity)
-    if user:
-        users_repository.update_by_id(
-            user.get("_id") or user.get("id"),
-            {'$set': {'username': new_username}}
-        )
-        invalidate_user_cache(user.get("email"), user.get("_id") or user.get("id"))
-        return jsonify({'username': new_username}), 200
-    else:
+    user = users_repository.find_by_identity(get_jwt_identity())
+    if not user:
         return jsonify({'message': 'Usuario no encontrado'}), 404
+    if new_username == user.get("username"):
+        return jsonify({'username': new_username}), 200
+
+    if users_repository.find_by_username(new_username):
+        return jsonify({'message': 'El nombre de usuario ya está en uso'}), 400
+
+    user_id = user.get("_id") or user.get("id")
+    try:
+        users_repository.update_by_id(user_id, {'$set': {'username': new_username}})
+    except requests.HTTPError as error:
+        if _is_unique_violation(error):
+            return json_error("El nombre de usuario ya está en uso.", 409, code="username_taken")
+        raise
+    invalidate_user_cache(user.get("email"), user_id)
+    return jsonify({'username': new_username}), 200
 
 
-@app.route('/unlink_spotify', methods=['POST'])
+@core.route('/unlink_spotify', methods=['POST'])
 @jwt_required()
 @rate_limit(10)
 def unlink_spotify():
@@ -607,24 +558,23 @@ def unlink_spotify():
 
 # ------------------------------ Endpoints de SearchScreen ----------------------------------
 
-@app.route('/me', methods=['GET'])
+@core.route('/me', methods=['GET'])
 @jwt_required()
 def get_current_user():
     try:
-        user = get_current_session_user()
+        user = get_session_user(repositories)
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
-        user_data = serialize_current_user(user)
-
-        return jsonify({"user": user_data}), 200
+        followers = users_repository.list_follower_ids(user["_id"])
+        return jsonify({"user": serialize_current_user({**user, "followers": followers})}), 200
 
     except Exception:
         logger.exception("Error al obtener usuario actual")
         return internal_error("Error al obtener el usuario.")
 
 
-@app.route('/logout', methods=['POST'])
+@core.route('/logout', methods=['POST'])
 @jwt_required()
 @rate_limit(20)
 def logout():
@@ -632,7 +582,7 @@ def logout():
         jwt_data = get_jwt()
         jti = jwt_data.get("jti")
         if jti:
-            cache = app.extensions.get("cache")
+            cache = current_app.extensions.get("cache")
             if cache:
                 exp = jwt_data.get("exp")
                 now = int(datetime.now(timezone.utc).timestamp())
@@ -644,232 +594,13 @@ def logout():
         return internal_error("Error al cerrar sesión.")
 
 
-def normalize_search_query(query):
-    return " ".join((query or "").strip().lower().split())
-
-
-def spotify_search_token(user_email):
-    token = get_valid_spotify_token(user_email, users_repository)
-    if token:
-        return token
-    client_id = os.getenv("SPOTIFY_CLIENT_ID")
-    client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
-    if not client_id or not client_secret:
-        return None
-    try:
-        manager = SpotifyClientCredentials(client_id=client_id, client_secret=client_secret)
-        return manager.get_access_token(as_dict=False)
-    except Exception:
-        logger.exception("Could not get Spotify app token for search")
-        return None
-
-
-def entity_search_card(row):
-    metadata = row.get("metadata") or {}
-    entity_type = row.get("entity_type")
-    artists = [part.strip() for part in (row.get("artist") or "").split(",") if part.strip()]
-    return {
-        "id": row.get("spotify_id"),
-        "entityId": row.get("spotify_id"),
-        "entityType": entity_type,
-        "name": row.get("name"),
-        "title": row.get("name"),
-        "artist": row.get("artist"),
-        "artists": artists,
-        "album": row.get("album"),
-        "url": row.get("spotify_url"),
-        "image": row.get("image"),
-        "cover_image": row.get("image"),
-        "release_date": metadata.get("release_date"),
-        "total_tracks": metadata.get("total_tracks"),
-        "genres": metadata.get("genres", []),
-        "popularity": metadata.get("popularity", 0),
-        "followers": metadata.get("followers", 0),
-        "ratingCount": metadata.get("rating_count", 0),
-        "favoriteCount": metadata.get("favorite_count", 0),
-    }
-
-
-def rank_search_results(results, query):
-    normalized = normalize_search_query(query)
-    def score(item):
-        name = normalize_search_query(item.get("name") or item.get("title") or "")
-        artist = normalize_search_query(item.get("artist") or "")
-        exact = 1000 if name == normalized else 0
-        prefix = 250 if name.startswith(normalized) else 0
-        contains = 80 if normalized in name else 0
-        artist_match = 40 if normalized and normalized in artist else 0
-        popularity = int(item.get("popularity") or 0)
-        ratings = int(item.get("ratingCount") or 0) * 3
-        favorites = int(item.get("favoriteCount") or 0) * 2
-        return exact + prefix + contains + artist_match + popularity + ratings + favorites
-    return sorted(results, key=score, reverse=True)
-
-
-def spotify_search_results(search_type, query, limit, access_token):
-    if not access_token:
-        return []
-    spotify_type = {"song": "track", "album": "album", "artist": "artist"}[search_type]
-    sp = spotipy.Spotify(auth=access_token, requests_timeout=8)
-    results = sp.search(q=query, type=spotify_type, limit=limit)
-    items = results.get(f"{spotify_type}s", {}).get("items", [])
-    cards = []
-    for item in items:
-        if search_type == "song":
-            album = item.get("album") or {}
-            artists = item.get("artists") or []
-            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
-            cards.append({
-                "id": item.get("id"),
-                "entityId": item.get("id"),
-                "entityType": "song",
-                "name": item.get("name"),
-                "title": item.get("name"),
-                "artists": artist_names,
-                "artist": ", ".join(artist_names),
-                "album": album.get("name"),
-                "cover_image": (album.get("images") or [{}])[0].get("url"),
-                "image": (album.get("images") or [{}])[0].get("url"),
-                "url": (item.get("external_urls") or {}).get("spotify"),
-                "preview_url": item.get("preview_url"),
-            })
-        elif search_type == "album":
-            artists = item.get("artists") or []
-            artist_names = [artist.get("name") for artist in artists if artist.get("name")]
-            cards.append({
-                "id": item.get("id"),
-                "entityId": item.get("id"),
-                "entityType": "album",
-                "name": item.get("name"),
-                "title": item.get("name"),
-                "artist": ", ".join(artist_names),
-                "artists": artist_names,
-                "release_date": item.get("release_date"),
-                "total_tracks": item.get("total_tracks"),
-                "cover_image": (item.get("images") or [{}])[0].get("url"),
-                "image": (item.get("images") or [{}])[0].get("url"),
-                "url": (item.get("external_urls") or {}).get("spotify"),
-            })
-        else:
-            cards.append({
-                "id": item.get("id"),
-                "entityId": item.get("id"),
-                "entityType": "artist",
-                "name": item.get("name"),
-                "genres": item.get("genres") or [],
-                "popularity": item.get("popularity", 0),
-                "followers": (item.get("followers") or {}).get("total", 0),
-                "image": (item.get("images") or [{}])[0].get("url"),
-                "url": (item.get("external_urls") or {}).get("spotify"),
-            })
-    return [card for card in cards if card.get("id") and card.get("name")]
-
-
-def upsert_search_cards(search_type, cards):
-    entity_type = search_type
-    for card in cards:
-        metadata = {
-            "release_date": card.get("release_date"),
-            "total_tracks": card.get("total_tracks"),
-            "genres": card.get("genres") or [],
-            "popularity": card.get("popularity", 0),
-            "followers": card.get("followers", 0),
-            "preview_url": card.get("preview_url"),
-        }
-        repositories.music_entities.upsert(
-            entity_type,
-            card.get("id"),
-            card.get("name"),
-            image=card.get("image") or card.get("cover_image"),
-            artist=card.get("artist"),
-            album=card.get("album"),
-            spotify_url=card.get("url"),
-            metadata={k: v for k, v in metadata.items() if v not in (None, [], "")},
-        )
-
-
-def search_profiles_payload(query, limit, offset, current_user):
-    current_following = set(str(user_id) for user_id in (current_user or {}).get("following", []))
-    blocked_user_ids = users_repository.blocked_user_ids(current_user["_id"]) if current_user else set()
-    users = users_repository.search_profiles(query, limit, offset)
-    profiles = []
-    for user in users:
-        profile = serialize_public_profile(user)
-        profile_id = str(profile.get("id") or "")
-        if profile_id in blocked_user_ids:
-            continue
-        profile["isFollowing"] = profile_id in current_following
-        profile["counts"] = {
-            "followers": user.get("followerCount", len(user.get("followers", []) or [])),
-            "following": user.get("followingCount", len(user.get("following", []) or [])),
-        }
-        profiles.append(profile)
-    return profiles
-
-
-@app.route('/search', methods=['GET'])
-@jwt_required()
-@rate_limit(120)
-def unified_search():
-    search_type = request.args.get('type', '').strip().lower()
-    query = normalize_search_query(request.args.get('q', ''))
-    limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-    offset = get_int_arg('offset', 0, minimum=0)
-    if search_type not in ('song', 'album', 'artist', 'profile'):
-        return json_error("Tipo de búsqueda inválido.", 400, code="invalid_search_type")
-    if not query:
-        return jsonify({"message": "Se requiere un parámetro de búsqueda (q)"}), 400
-    if len(query) > 80:
-        return json_error("La búsqueda es demasiado larga.", 400, code="invalid_query")
-
-    try:
-        current_user = get_current_session_user()
-        user_id = str(current_user.get("_id")) if current_user else "anonymous"
-        cache_scope = user_id if search_type == 'profile' else 'public'
-        cache_key = f"search:v2:{cache_scope}:{search_type}:{query}:{limit}:{offset}"
-        cached = app.extensions["cache"].get(cache_key)
-        if cached is not None:
-            return jsonify(cached), 200
-
-        if search_type == 'profile':
-            results = search_profiles_payload(query, limit, offset, current_user)
-            payload = {"type": search_type, "results": results, "profiles": results, "source": "read_model"}
-            app.extensions["cache"].set(cache_key, payload, ttl=90)
-            return jsonify(payload), 200
-
-        db_rows = repositories.music_entities.search(search_type, query, limit=limit, offset=offset)
-        db_results = [entity_search_card(row) for row in db_rows]
-        db_results = [item for item in db_results if item.get("id") and item.get("name")]
-        source = "read_model"
-        results = db_results[:limit]
-
-        if len(results) < limit:
-            access_token = spotify_search_token(get_jwt_identity())
-            spotify_results = spotify_search_results(search_type, query, limit, access_token)
-            seen = {item.get("id") for item in results}
-            merged = results + [item for item in spotify_results if item.get("id") not in seen]
-            results = merged[:limit]
-            if spotify_results:
-                upsert_search_cards(search_type, spotify_results)
-                source = "hybrid" if db_results else "spotify_live"
-
-        legacy_key = {"song": "tracks", "album": "albums", "artist": "artists"}[search_type]
-        results = rank_search_results(results, query)
-        payload = {"type": search_type, "results": results, legacy_key: results, "source": source}
-        app.extensions["cache"].set(cache_key, payload, ttl=300)
-        return jsonify(payload), 200
-    except Exception:
-        logger.exception("Error al buscar")
-        return internal_error("Error al buscar.")
-
-
-@app.route('/social/suggestions', methods=['GET'])
+@core.route('/social/suggestions', methods=['GET'])
 @jwt_required()
 @rate_limit(60)
 def social_suggestions():
     try:
         limit = get_int_arg('limit', 10, minimum=1, maximum=25)
-        current_user = get_current_session_user()
+        current_user = get_session_user(repositories)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -938,65 +669,7 @@ def social_suggestions():
 
 
 
-@app.route('/videos', methods=['GET'])
-@jwt_required()
-@rate_limit(60)
-def get_videos():
-    cache_key = "videos:music"
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"videos": cached}), 200
-
-    if not YOUTUBE_API_KEY:
-        return jsonify({"videos": []}), 200
-
-    youtube_url = "https://www.googleapis.com/youtube/v3/search"
-    params = {
-        "part": "snippet",
-        "q": "music",
-        "type": "video",
-        "videoCategoryId": "10",
-        "regionCode": "US",
-        "maxResults": 10,
-        "key": YOUTUBE_API_KEY
-    }
-
-    try:
-        response = requests.get(youtube_url, params=params, timeout=15)
-        response.raise_for_status()
-
-        videos = response.json().get("items", [])
-        formatted_videos = []
-        for video in videos:
-            snippet = video.get("snippet") or {}
-            video_id = (video.get("id") or {}).get("videoId")
-            if not video_id:
-                continue
-            thumbnails = snippet.get("thumbnails") or {}
-            thumbnail = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url")
-            formatted_videos.append({
-                "title": snippet.get("title"),
-                "artist": snippet.get("channelTitle"),
-                "channel": snippet.get("channelTitle"),
-                "thumbnail": thumbnail,
-                "image": thumbnail,
-                "videoId": video_id,
-                "url": f"https://www.youtube.com/watch?v={video_id}",
-                "source": "youtube",
-            })
-        app.extensions["cache"].set(cache_key, formatted_videos, ttl=600)
-        return jsonify({"videos": formatted_videos}), 200
-
-    except requests.exceptions.HTTPError as errh:
-        logger.error("HTTP Error al obtener videos: %s", errh)
-        logger.error("YouTube response content: %s", response.text)
-        return jsonify({"error": "Error al obtener los videos", "details": response.text}), response.status_code
-    except requests.exceptions.RequestException as err:
-        logger.error("Error al obtener videos: %s", err)
-        return jsonify({"error": "Error al obtener los videos"}), 500
-
-
-@app.route('/profile_details', methods=['GET'])
+@core.route('/profile_details', methods=['GET'])
 @jwt_required()
 def get_profile_details():
     profile_id = request.args.get('profile_id')
@@ -1005,7 +678,7 @@ def get_profile_details():
 
     try:
         cache_key = f"profile_details:{profile_id}"
-        cached = app.extensions["cache"].get(cache_key)
+        cached = current_app.extensions["cache"].get(cache_key)
         if cached is not None:
             return jsonify(cached), 200
 
@@ -1021,14 +694,14 @@ def get_profile_details():
             "followers": len(user.get("followers", []) or []),
             "following": len(user.get("following", []) or []),
         }
-        app.extensions["cache"].set(cache_key, profile_data, ttl=120)
+        current_app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
     except Exception:
         logger.exception("Error al cargar perfil")
         return internal_error("Error al cargar el perfil.")
 
 
-@app.route('/public_profile/<username>', methods=['GET'])
+@core.route('/public_profile/<username>', methods=['GET'])
 @rate_limit(60)
 def public_profile(username):
     username = (username or '').strip()
@@ -1054,7 +727,7 @@ def public_profile(username):
         return internal_error("Error al cargar el perfil público.")
 
 
-@app.route('/profile_compatibility', methods=['GET'])
+@core.route('/profile_compatibility', methods=['GET'])
 @jwt_required()
 @rate_limit(60)
 def profile_compatibility():
@@ -1175,14 +848,18 @@ def profile_compatibility():
 
 
 
-@app.route('/spotify/currently_playing', methods=['GET'])
+@core.route('/spotify/currently_playing', methods=['GET'])
 @jwt_required()
 @rate_limit(60)
 def spotify_currently_playing():
-    user_email = get_jwt_identity()
-    access_token = get_valid_spotify_token(user_email, users_repository)
+    access_token = get_valid_spotify_token(get_jwt_identity(), users_repository)
     if not access_token:
-        return jsonify({'error': 'Por favor, inicia sesión en Spotify.'}), 401
+        return jsonify({
+            'is_playing': False,
+            'item': None,
+            'requires_reconnect': True,
+            'message': 'Conecta Spotify para ver lo que escuchas.',
+        }), 200
 
     try:
         sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
@@ -1223,7 +900,7 @@ def spotify_currently_playing():
         return jsonify({'is_playing': False, 'item': None, 'requires_reconnect': False, 'message': 'Error al obtener la canción actual.'}), 200
 
 
-@app.route('/charts/top_rated', methods=['GET'])
+@core.route('/charts/top_rated', methods=['GET'])
 @jwt_required()
 @rate_limit(60)
 def top_rated_charts():
@@ -1234,7 +911,7 @@ def top_rated_charts():
         return json_error("Tipo de entidad inválido.", 400, code="invalid_entity_type")
 
     cache_key = f"charts:top_rated:{entity_type}:{limit}"
-    cached = app.extensions["cache"].get(cache_key)
+    cached = current_app.extensions["cache"].get(cache_key)
     if cached is not None:
         return jsonify({"entityType": entity_type, "items": cached}), 200
 
@@ -1290,7 +967,7 @@ def top_rated_charts():
                 "artist": meta.get("artist") or item.get("artist"),
             })
 
-        app.extensions["cache"].set(cache_key, results, ttl=600)
+        current_app.extensions["cache"].set(cache_key, results, ttl=600)
         return jsonify({"entityType": entity_type, "items": results}), 200
 
     except Exception:
@@ -1298,11 +975,11 @@ def top_rated_charts():
         return internal_error("Error al obtener los charts.")
 
 
-@app.route('/wrapped/monthly', methods=['GET'])
+@core.route('/wrapped/monthly', methods=['GET'])
 @jwt_required()
 @rate_limit(30)
 def monthly_wrapped():
-    current_user = get_current_session_user()
+    current_user = get_session_user(repositories)
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -1321,7 +998,7 @@ def monthly_wrapped():
 
     user_id = str(current_user["_id"])
     cache_key = f"wrapped:monthly:{user_id}:{target_year:04d}-{target_month:02d}"
-    cached = app.extensions["cache"].get(cache_key)
+    cached = current_app.extensions["cache"].get(cache_key)
     if cached is not None:
         return jsonify(cached), 200
 
@@ -1441,24 +1118,24 @@ def monthly_wrapped():
             "recentFavorites": monthly_favorites[:5],
         }
 
-        app.extensions["cache"].set(cache_key, wrapped, ttl=300)
+        current_app.extensions["cache"].set(cache_key, wrapped, ttl=300)
         return jsonify(wrapped), 200
     except Exception:
         logger.exception("Error al obtener monthly wrapped")
         return internal_error("Error al obtener tu resumen mensual.")
 
 
-@app.route('/badges', methods=['GET'])
+@core.route('/badges', methods=['GET'])
 @jwt_required()
 @rate_limit(30)
 def user_badges():
-    current_user = get_current_session_user()
+    current_user = get_session_user(repositories)
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     user_id = str(current_user["_id"])
     cache_key = f"badges:{user_id}"
-    cached = app.extensions["cache"].get(cache_key)
+    cached = current_app.extensions["cache"].get(cache_key)
     if cached is not None:
         return jsonify({"badges": cached}), 200
 
@@ -1539,87 +1216,77 @@ def user_badges():
         add_badge("single_year_saga", "Single-Year Saga", "One archive year has 250+ listening hours", "trophy", "legendary", top_imported_year_hours >= 250)
         add_badge("taste_oracle", "Taste Oracle", "200+ ratings, 100+ favorites, and 6 active months", "magic", "legendary", len(rating_values) >= 200 and len(favorites) >= 100 and len(months_with_activity) >= 6)
 
-        app.extensions["cache"].set(cache_key, badges, ttl=300)
+        current_app.extensions["cache"].set(cache_key, badges, ttl=300)
         return jsonify({"badges": badges}), 200
     except Exception:
         logger.exception("Error al obtener badges")
         return internal_error("Error al obtener tus badges.")
 
 
-@app.route('/activity', methods=['GET'])
-@jwt_required()
-@rate_limit(60)
-def activity_feed():
-    started = now_ms()
-    limit = get_int_arg('limit', 20, minimum=1, maximum=50)
-    scope = request.args.get('scope', 'global').strip()
-    cursor = request.args.get('cursor')
+def create_app(config=None, *, repos=None, cache=None):
+    """Create a Flask instance with its own configuration, repositories and cache."""
+    from .config import Config
 
-    current_user = get_current_session_user()
-    if not current_user:
-        return jsonify({"message": "Usuario no encontrado."}), 404
+    application = Flask(__name__)
+    application.config.from_object(Config)
+    if config is not None:
+        application.config.update(config)
 
-    current_user_id = str(current_user["_id"])
-    blocked_user_ids = users_repository.blocked_user_ids(current_user_id)
-    is_personalized = scope == 'personalized'
+    logging.basicConfig(level=logging.INFO)
+    if not application.testing and os.getenv("SENTRY_DSN") and sentry_sdk and FlaskIntegration:
+        sentry_sdk.init(
+            dsn=os.getenv("SENTRY_DSN"),
+            integrations=[FlaskIntegration()],
+            traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.05")),
+            environment=os.getenv("ENVIRONMENT", "production"),
+        )
 
-    if is_personalized:
-        following_ids = current_user.get('following', [])
-        relevant_ids = list(set(following_ids + [current_user_id]))
-        if not relevant_ids:
-            return jsonify({"activities": []}), 200
-        cache_key = f"activity:personalized:{current_user_id}:{limit}:cursor:{cursor or 'first'}"
+    repos = repos if repos is not None else create_repositories(application)
+    cache = cache if cache is not None else create_cache(
+        application.config.get("REDIS_URL"), default_ttl=300,
+        require_redis=application.config["IS_PRODUCTION"],
+    )
+    application.extensions.update(repositories=repos, cache=cache, spotify_auth_codes=cache)
+    jwt.init_app(application)
+
+    if application.config["CORS_ORIGINS"]:
+        CORS(application, origins=application.config["CORS_ORIGINS"])
+    elif not application.config["IS_PRODUCTION"]:
+        CORS(application)
     else:
-        relevant_ids = None
-        cache_key = f"activity:global:{limit}:cursor:{cursor or 'first'}"
+        raise RuntimeError("CORS_ORIGINS is required in production but was not provided.")
 
-    cached = app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        if isinstance(cached, dict):
-            log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=True, scope=scope)
-            return jsonify(cached), 200
-        log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=True, scope=scope)
-        return jsonify({"activities": cached}), 200
+    application.before_request(assign_request_id)
+    application.after_request(add_request_id_header)
+    application.register_error_handler(ValidationError, handle_validation_error)
+    application.register_error_handler(404, handle_not_found)
+    application.register_error_handler(RedisError, handle_cache_unavailable)
+    application.register_error_handler(500, handle_unexpected_error)
 
-    try:
-        rows = repositories.ratings.client.rpc("activity_feed", {
-            "p_user_ids": relevant_ids if is_personalized else None,
-            "p_limit": limit + 1,
-            "p_before": cursor,
-        })
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-        rows = [row for row in rows if str(row.get("user_id") or "") not in blocked_user_ids]
-        activities = [{
-            "type": row.get("type"),
-            "entityType": row.get("entity_type"),
-            "entityId": row.get("entity_id"),
-            "userId": row.get("user_id"),
-            "commentId": row.get("comment_id"),
-            "username": row.get("username") or "Usuario",
-            "userPhoto": row.get("user_photo"),
-            "text": row.get("text"),
-            "rating": row.get("rating"),
-            "name": row.get("name"),
-            "image": row.get("image"),
-            "artist": row.get("artist"),
-            "timestamp": row.get("occurred_at"),
-        } for row in rows]
-        next_cursor = activities[-1]["timestamp"] if has_more and activities else None
+    if application.config["CREATE_DB_INDEXES"]:
+        repos.ratings.ensure_indexes()
+        repos.reviews.ensure_indexes()
+        repos.music_signals.ensure_indexes()
 
-        payload = {"activities": activities, "nextCursor": next_cursor, "hasMore": bool(next_cursor)}
-        app.extensions["cache"].set(cache_key, payload, ttl=300)
-        log_perf("activity_feed", duration_ms=elapsed_ms(started), cache_hit=False, scope=scope, count=len(activities), has_more=has_more)
-        return jsonify(payload), 200
-
-    except Exception:
-        logger.exception("Error al obtener activity feed")
-        return internal_error("Error al obtener el feed de actividad.")
+    for blueprint in (
+        activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
+        ratings.bp, reviews.bp, search.bp, social.bp, spotify_data.bp, spotify_link.bp, videos.bp, core,
+    ):
+        application.register_blueprint(blueprint)
+    return application
 
 
-# Ratings and social routes have been moved to blueprints.
+@lru_cache(maxsize=1)
+def _default_app():
+    return create_app()
 
+
+def __getattr__(name):
+    if name == "app":
+        return _default_app()
+    raise AttributeError(name)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=not app.config["IS_PRODUCTION"])
+    application = create_app()
+    application.run(host="0.0.0.0", port=5000, debug=not application.config["IS_PRODUCTION"])

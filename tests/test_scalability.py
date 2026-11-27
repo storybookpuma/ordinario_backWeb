@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from flask import Flask, g
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
@@ -14,8 +15,9 @@ os.environ.setdefault("CREATE_DB_INDEXES", "false")
 
 from src.repositories.supabase.users_repository import SupabaseUsersRepository
 from src.repositories.supabase_client import InstrumentedSupabaseSession, SupabaseRestClient
+from src.services import search
 from src.utils.api import rate_limit
-from src.utils.cache import create_cache, invalidate_user_session_caches
+from src.utils.cache import TimedCache, create_cache, invalidate_user_session_caches
 
 
 class ScalabilityTests(unittest.TestCase):
@@ -42,16 +44,70 @@ class ScalabilityTests(unittest.TestCase):
     def test_production_jwt_check_fails_closed_without_redis(self):
         app_module = importlib.import_module("src.app")
         app = app_module.app
-        original = app.extensions.get("cache")
-        original_production = app.config["IS_PRODUCTION"]
-        try:
-            app.extensions["cache"] = None
-            app.config["IS_PRODUCTION"] = True
+        with (
+            app.app_context(),
+            patch.dict(app.extensions, {"cache": None}),
+            patch.dict(app.config, {"IS_PRODUCTION": True}),
+        ):
             with self.assertRaises(RuntimeError):
                 app_module.check_if_token_revoked({}, {"jti": "token-id"})
-        finally:
-            app.extensions["cache"] = original
-            app.config["IS_PRODUCTION"] = original_production
+
+    def test_factory_isolates_cache_and_request_configuration(self):
+        app_module = importlib.import_module("src.app")
+        first_repos = MagicMock()
+        first_repos.users.client.select.return_value = []
+        second_repos = MagicMock()
+        second_repos.users.client.select.side_effect = RuntimeError("Database down")
+        config = {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None}
+        first = app_module.create_app(config, repos=first_repos)
+        second = app_module.create_app(config, repos=second_repos)
+        first.extensions["cache"].set("isolated", True)
+
+        self.assertIsNone(second.extensions["cache"].get("isolated"))
+        self.assertEqual(first.test_client().get("/readyz").status_code, 200)
+        self.assertEqual(second.test_client().get("/readyz").status_code, 503)
+
+    def test_local_readiness_reports_configured_redis_failure(self):
+        app_module = importlib.import_module("src.app")
+        app = app_module.app
+        cache = MagicMock()
+        cache.client.ping.side_effect = RedisConnectionError("Redis down")
+        with (
+            patch.dict(app.config, {"IS_PRODUCTION": False, "REDIS_URL": "redis://local"}),
+            patch.dict(app.extensions, {"cache": cache}),
+            patch.dict(app.extensions, {"repositories": MagicMock()}),
+        ):
+            response = app.test_client().get("/readyz")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["dependencies"], {"database": "ok", "redis": "unavailable"})
+        self.assertEqual(response.json["code"], "not_ready")
+
+    def test_rating_write_stays_successful_when_cache_invalidation_fails(self):
+        app_module = importlib.import_module("src.app")
+        app = app_module.app
+        repos = MagicMock()
+        repos.users.find_basic_by_identity.return_value = {"_id": "user-1"}
+        repos.ratings.find_user_rating.return_value = None
+        repos.ratings.summarize_entity.return_value = {
+            "averageRating": 7.0, "ratingCount": 1, "ratingDistribution": {"7": 1},
+        }
+        cache = MagicMock()
+        cache.get.return_value = None
+        cache.increment.return_value = 1
+        cache.delete.side_effect = RedisConnectionError("Redis down")
+        with app.app_context():
+            token = app_module.create_session_token("user-1")
+        with patch.dict(app.extensions, {"cache": cache, "repositories": repos}):
+            response = app.test_client().post(
+                "/rate_entity",
+                json={"entityType": "song", "entityId": "song-1", "rating": 7},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json["ratingDistribution"], {"7": 1})
+        repos.ratings.create.assert_called_once()
 
     def test_session_invalidation_removes_email_and_id_keys(self):
         cache = MagicMock()
@@ -80,16 +136,71 @@ class ScalabilityTests(unittest.TestCase):
         self.assertEqual(client.select.call_args.kwargs["columns"], "id,username,profile_picture,plan")
 
     def test_profile_search_uses_batch_counts_in_response(self):
-        app_module = importlib.import_module("src.app")
         users = MagicMock()
         users.search_profiles.return_value = [{
             "_id": "user-2", "username": "Other", "followers": [], "following": [],
             "followerCount": 42, "followingCount": 7,
         }]
         users.blocked_user_ids.return_value = set()
-        with patch.object(app_module, "users_repository", users):
-            profiles = app_module.search_profiles_payload("Other", 10, 0, {"_id": "user-1", "following": []})
+        profiles = search.search_profiles(users, TimedCache(), "Other", 10, 0, {"_id": "user-1", "following": []})
         self.assertEqual(profiles[0]["counts"], {"followers": 42, "following": 7})
+
+    def test_profile_search_reuses_candidates_and_checks_viewer_relationships(self):
+        app_module = importlib.import_module("src.app")
+        repos = MagicMock()
+        repos.users.find_session_by_identity.side_effect = lambda user_id: {
+            "_id": user_id,
+            "following": ["target"] if user_id == "alice" else [],
+        }
+        repos.users.search_profiles.return_value = [{"_id": "target", "username": "Target"}]
+        repos.users.blocked_user_ids.side_effect = [set(), set(), {"target"}]
+        app = app_module.create_app({"TESTING": True, "REDIS_URL": None}, repos=repos)
+        client = app.test_client()
+
+        with app.app_context():
+            alice = {"Authorization": f"Bearer {app_module.create_session_token('alice')}"}
+            bob = {"Authorization": f"Bearer {app_module.create_session_token('bob')}"}
+
+        route = "/search?type=profile&q=target"
+        first = client.get(route, headers=alice)
+        self.assertTrue(first.json["results"][0]["isFollowing"])
+        self.assertTrue(first.cache_control.private)
+        self.assertTrue(first.cache_control.no_store)
+        self.assertFalse(client.get(route, headers=bob).json["results"][0]["isFollowing"])
+        self.assertEqual(client.get(route, headers=alice).json["results"], [])
+        repos.users.search_profiles.assert_called_once_with("target", 10, 0)
+
+    def test_music_search_caches_spotify_fallback_per_account(self):
+        app_module = importlib.import_module("src.app")
+        repos = MagicMock()
+        repos.users.find_session_by_identity.side_effect = lambda user_id: {"_id": user_id}
+        repos.music_entities.search.return_value = []
+        app = app_module.create_app({"TESTING": True, "REDIS_URL": None}, repos=repos)
+        client = app.test_client()
+
+        with app.app_context():
+            alice = {"Authorization": f"Bearer {app_module.create_session_token('alice')}"}
+            bob = {"Authorization": f"Bearer {app_module.create_session_token('bob')}"}
+
+        with (
+            patch.object(search, "get_valid_spotify_token", side_effect=lambda user_id, _users: user_id),
+            patch.object(search, "spotify_search_results", side_effect=lambda _kind, _query, _limit, token: [
+                {"id": token, "name": "Track name"},
+            ]) as spotify,
+        ):
+            route = "/search?type=song&q=track"
+            self.assertEqual(client.get(route, headers=alice).json["results"][0]["id"], "alice")
+            self.assertEqual(client.get(route, headers=bob).json["results"][0]["id"], "bob")
+            self.assertEqual(client.get(route, headers=alice).json["results"][0]["id"], "alice")
+            self.assertEqual(spotify.call_count, 2)
+
+        repos.music_entities.search.return_value = [{"spotify_id": "catalog", "name": "Catalog track"}]
+        with patch.object(search, "spotify_search_results") as spotify:
+            route = "/search?type=song&q=catalog&limit=1"
+            self.assertEqual(client.get(route, headers=alice).json["results"][0]["id"], "catalog")
+            self.assertEqual(client.get(route, headers=bob).json["results"][0]["id"], "catalog")
+            self.assertEqual(repos.music_entities.search.call_count, 3)
+            spotify.assert_not_called()
 
     def test_supabase_session_tracks_calls_in_request(self):
         app = Flask(__name__)

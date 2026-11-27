@@ -50,6 +50,16 @@ class SupabaseArtistReleasesRepository:
             offset=offset,
         )
 
+    def recent_for_artists(self, artist_ids, since, *, limit=20):
+        return self.client.select(
+            self.table,
+            artist_id_in=",".join(artist_ids),
+            release_group_in="album,single,compilation",
+            release_date_gte=since.isoformat(),
+            order="release_date.desc.nullslast",
+            limit=limit,
+        )
+
     def count_for_artist(self, artist_id, release_type="albums"):
         groups = "album" if release_type == "albums" else "single,appears_on,compilation"
         return self.client.count(self.table, artist_id=str(artist_id), release_group_in=groups)

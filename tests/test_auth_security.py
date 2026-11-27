@@ -2,7 +2,12 @@ import hashlib
 import importlib
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+from werkzeug.security import generate_password_hash
+
+from src.repositories.supabase.users_repository import SupabaseUsersRepository
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
@@ -15,8 +20,6 @@ class AuthSecurityTests(unittest.TestCase):
     def setUp(self):
         from src.utils.cache import TimedCache
         self.module = importlib.import_module("src.app")
-        self.app = self.module.app
-        self.app.config["TESTING"] = True
         self.store = TimedCache()
         self.users = MagicMock()
         self.user = {"_id": "user-1", "email": "me@example.com", "username": "Me"}
@@ -26,10 +29,9 @@ class AuthSecurityTests(unittest.TestCase):
         self.oauth = MagicMock()
         self.oauth.get_authorize_url.side_effect = lambda state: f"https://accounts.spotify.com/authorize?state={state}"
         self.oauth.get_access_token.return_value = {"access_token": "a", "refresh_token": "r", "expires_at": 9999999999}
+        self.app = self.module.create_app({"TESTING": True}, repos=SimpleNamespace(users=self.users), cache=self.store)
         self.patches = [
-            patch.object(self.module, "users_repository", self.users),
             patch.object(self.module, "create_spotify_oauth", return_value=self.oauth),
-            patch.dict(self.app.extensions, {"spotify_auth_codes": self.store, "cache": self.store}),
         ]
         for p in self.patches:
             p.start()
@@ -44,6 +46,36 @@ class AuthSecurityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         return payload, payload["authUrl"].split("state=")[1]
+
+    def test_invalid_session_uses_common_error_body(self):
+        response = self.client.get("/me", headers={"Authorization": "Bearer malformed"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json["code"], "session_invalid")
+        self.assertEqual(response.json["request_id"], response.headers["X-Request-ID"])
+
+    def test_restored_session_preserves_followers_and_following(self):
+        password = "test-password"
+        client = MagicMock()
+        client.select_one.return_value = {
+            "id": "user-1", "username": "Me", "email": "me@example.com",
+            "password_hash": generate_password_hash(password),
+        }
+        client.select.side_effect = lambda _table, **filters: (
+            [{"follower_id": "user-2"}] if "following_id" in filters else [{"following_id": "user-3"}]
+        )
+        self.app.extensions["repositories"].users = SupabaseUsersRepository(client)
+        self.store.set("session_user:user-1", {**self.user, "following": ["user-3"], "followers": []})
+
+        login = self.client.post("/login", json={"email": "me@example.com", "password": password})
+        self.assertEqual(login.status_code, 200)
+        headers = {"Authorization": f"Bearer {login.json['jwt']}"}
+        restored = self.client.get("/me", headers=headers)
+
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json["user"]["followers"], login.json["user"]["followers"])
+        self.assertEqual(restored.json["user"]["followers"], ["user-2"])
+        self.assertEqual(restored.json["user"]["following"], ["user-3"])
+        self.assertEqual(self.store.get("session_user:user-1")["followers"], [])
 
     def test_oauth_requires_songbox_session(self):
         self.assertEqual(self.client.post('/auth/spotify/start', json={}).status_code, 401)

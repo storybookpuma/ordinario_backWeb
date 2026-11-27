@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
+from requests import RequestException
 import logging
 
 from ..utils.api import (
@@ -13,7 +14,7 @@ from ..utils.api import (
     internal_error,
 )
 from ..serializers import serialize_public_comment
-from ..utils.cache import invalidate_user_home_caches
+from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, mobile_entity_public_cache_key
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 logger = logging.getLogger(__name__)
@@ -62,7 +63,21 @@ def _invalidate_comments_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
         cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
-        cache.delete_prefix(f"mobile:entity_public:")
+
+
+def _invalidate_comment_count_cache(entity_type, entity_id):
+    cache = current_app.extensions.get("cache")
+    if cache and entity_type != "profile":
+        cache.delete(mobile_entity_public_cache_key(entity_type, entity_id))
+
+
+def _notify_comment_interaction(repos, owner_id, actor_id, interaction, *, entity_type, entity_id, metadata):
+    try:
+        repos.notifications.create(
+            owner_id, actor_id, interaction, entity_type=entity_type, entity_id=entity_id, metadata=metadata,
+        )
+    except RequestException:
+        logger.warning("Comment saved; notification could not be delivered", exc_info=True)
 
 
 def _blocked_user_ids(repos, user_id):
@@ -118,24 +133,24 @@ def add_comment(entity_type, entity_id):
         if parent_id:
             comment["parent_id"] = parent_id
 
+        rating = repos.ratings.find_user_rating(entity_type, entity_id, user["_id"])
+        parent_comment = repos.comments.find_for_entity(parent_id, entity_type, entity_obj_id) if parent_id else None
         inserted = repos.comments.create(comment)
         inserted = serialize_public_comment(inserted, entity_type)
-        rating = repos.ratings.find_user_rating(entity_type, entity_id, user["_id"])
         inserted["author_rating"] = rating["rating"] if rating else 0
         inserted["reply_count"] = 0
-        if parent_id:
-            parent_comment = repos.comments.find_for_entity(parent_id, entity_type, entity_obj_id)
-            if parent_comment:
-                repos.notifications.create(
-                    parent_comment.get("user_id"),
-                    user_id,
-                    "reply",
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    metadata={"commentId": inserted.get("_id"), "parentCommentId": parent_id},
-                )
-        _invalidate_comments_cache(entity_type, entity_obj_id)
-        _invalidate_comment_side_effect_caches(user_id)
+        if parent_comment:
+            _notify_comment_interaction(
+                repos, parent_comment.get("user_id"), user_id, "reply",
+                entity_type=entity_type, entity_id=entity_id,
+                metadata={"commentId": inserted.get("_id"), "parentCommentId": parent_id},
+            )
+        invalidate_after_write(
+            "comment creation",
+            lambda: _invalidate_comments_cache(entity_type, entity_obj_id),
+            lambda: _invalidate_comment_count_cache(entity_type, entity_obj_id),
+            lambda: _invalidate_comment_side_effect_caches(user_id),
+        )
         return jsonify({"message": "Comentario agregado exitosamente.", "comment": inserted}), 201
 
     except ValidationError:
@@ -171,8 +186,12 @@ def delete_comment(entity_type, entity_id, comment_id):
             return jsonify({"message": "No tienes permiso para eliminar este comentario."}), 403
 
         repos.comments.delete_by_id(comment_id)
-        _invalidate_comments_cache(entity_type, entity_obj_id)
-        _invalidate_comment_side_effect_caches(user_id)
+        invalidate_after_write(
+            "comment deletion",
+            lambda: _invalidate_comments_cache(entity_type, entity_obj_id),
+            lambda: _invalidate_comment_count_cache(entity_type, entity_obj_id),
+            lambda: _invalidate_comment_side_effect_caches(user_id),
+        )
         return jsonify({"message": "Comentario eliminado exitosamente."}), 200
 
     except ValidationError:
@@ -264,6 +283,35 @@ def get_comments(entity_type, entity_id):
     except Exception:
         current_app.logger.error("Error al obtener los comentarios")
         return internal_error("Error al obtener los comentarios.")
+
+
+@bp.route("/comments/<uuid:comment_id>", methods=["GET"])
+@jwt_required()
+@rate_limit(120)
+def get_comment(entity_type, entity_id, comment_id):
+    validate_entity_type(entity_type)
+    repos = _get_repos()
+    user = _find_basic_user(repos, get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado."}), 404
+
+    entity_obj_id = _resolve_entity_read(entity_type, entity_id)
+    if entity_obj_id is None:
+        return jsonify({"message": "ID de entidad inválido."}), 400
+
+    try:
+        excluded = {str(user_id) for user_id in repos.users.blocked_user_ids(user["_id"])}
+        comment = repos.comments.find_for_entity(comment_id, entity_type, entity_obj_id, root_only=True)
+        if comment and str(comment["user_id"]) not in excluded:
+            rating = repos.ratings.find_user_rating(entity_type, entity_id, comment["user_id"])
+            result = serialize_public_comment(comment, entity_type)
+            result["author_rating"] = rating["rating"] if rating else 0
+            result["reply_count"] = repos.comments.reply_counts([result["_id"]]).get(result["_id"], 0)
+            return jsonify({"comment": result}), 200
+        return jsonify({"message": "Esta reseña no está disponible."}), 404
+    except Exception:
+        logger.exception("Error al obtener una reseña")
+        return internal_error("No se pudo cargar la reseña.")
 
 
 @bp.route("/comments/<comment_id>/replies", methods=["GET"])
@@ -358,7 +406,7 @@ def report_comment(entity_type, entity_id, comment_id):
         return internal_error("Error al reportar comentario.")
 
 
-@bp.route("/comments/<comment_id>/like", methods=["POST"])
+@bp.route("/comments/<comment_id>/like", methods=["POST", "PUT"])
 @jwt_required()
 @rate_limit(120)
 def like_comment(entity_type, entity_id, comment_id):
@@ -380,36 +428,30 @@ def like_comment(entity_type, entity_id, comment_id):
         if not comment:
             return jsonify({"message": "Comentario no encontrado."}), 404
 
-        liked_by = comment.get("liked_by", [])
-
-        if user_id in liked_by:
-            repos.comments.update_reaction(comment_id, {
-                "$inc": {"likes": -1},
-                "$pull": {"liked_by": user_id},
-            })
-            liked = False
+        if request.method == "PUT":
+            liked = get_json_body().get("liked")
+            if not isinstance(liked, bool):
+                raise ValidationError({"liked": ["Debe ser true o false."]})
         else:
-            repos.comments.update_reaction(comment_id, {
-                "$inc": {"likes": 1},
-                "$addToSet": {"liked_by": user_id},
-            })
-            liked = True
+            liked = user_id not in comment.get("liked_by", [])
 
-        if liked:
-            comment["liked_by"] = [*liked_by, user_id]
-            repos.notifications.create(
-                comment.get("user_id"),
+        changed = repos.comments.set_like(comment_id, user_id, liked)
+        if changed:
+            invalidate_after_write("comment reaction", lambda: _invalidate_comments_cache(entity_type, entity_obj_id))
+        if changed and liked:
+            _notify_comment_interaction(
+                repos, comment.get("user_id"),
                 user_id,
                 "comment_like",
                 entity_type=entity_type,
                 entity_id=entity_id,
                 metadata={"commentId": comment_id},
             )
-        else:
-            comment["liked_by"] = [uid for uid in liked_by if uid != user_id]
-        comment["likes"] = len(comment["liked_by"])
+        comment = repos.comments.find_for_entity(comment_id, entity_type, entity_obj_id)
+        if not comment:
+            return jsonify({"message": "Comentario no encontrado."}), 404
+        liked = user_id in comment.get("liked_by", [])
         updated = serialize_public_comment(comment, entity_type)
-        _invalidate_comments_cache(entity_type, entity_obj_id)
         return jsonify({"message": "Like actualizado.", "comment": updated, "liked": liked}), 200
 
     except ValidationError:

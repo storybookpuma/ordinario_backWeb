@@ -25,6 +25,7 @@ def _invalidate_social_caches(email, user_id, target_id=None):
     invalidate_user_profile_caches(cache, user_id)
     cache.delete(f"profile_details:{user_id}")
     if target_id:
+        invalidate_user_session_caches(cache, user_id=target_id)
         invalidate_user_home_caches(cache, target_id)
         invalidate_user_profile_caches(cache, target_id)
         cache.delete(f"profile_details:{target_id}")

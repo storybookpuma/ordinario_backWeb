@@ -3,9 +3,10 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
 import logging
 
-from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error
-from ..utils.cache import invalidate_user_home_caches, invalidate_user_profile_caches
-from ..utils.jobs import create_queue, enqueue_job
+from redis.exceptions import RedisError
+
+from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
+from ..services.rating_effects import refresh_rating_views
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("ratings", __name__)
@@ -15,64 +16,12 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _invalidate_rating_cache(entity_type, entity_id, user_id=None):
-    cache = current_app.extensions.get("cache")
-    if cache:
-        if user_id:
-            cache.delete(f"entity_state:{user_id}:{entity_type}:{entity_id}")
-        cache.delete_prefix(f"mobile:entity_public:")
-        cache.delete(f"charts:top_rated:{entity_type}:10")
-        cache.delete(f"charts:top_rated:{entity_type}:20")
-        cache.delete(f"charts:top_rated:{entity_type}:50")
-        cache.delete_prefix("activity:")
-        invalidate_user_home_caches(cache, user_id)
-
-
-def _invalidate_profile_caches(user_id):
-    cache = current_app.extensions.get("cache")
-    if cache:
-        cache.delete_prefix(f"taste_wall:{user_id}:")
-        invalidate_user_home_caches(cache, user_id)
-        invalidate_user_profile_caches(cache, user_id)
-
-
-def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):
-    try:
-        repos.music_signals.create(
-            user_id,
-            "songbox",
-            "rating",
-            entity_type,
-            entity_id=entity_id,
-            spotify_id=entity_id,
-            strength=max(0, min(1, (rating or 0) / 10)),
-            metadata={"rating": rating, "name": name, "image": image, "artist": artist, "action": action},
-        )
-    except Exception:
-        logger.exception("Failed to record rating music signal")
-
-
-def _enqueue_taste_profile_recompute(user):
-    queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
-    user_id = str(user.get("_id") or user.get("id"))
-    user_email = user.get("email")
-    if not queue or not user_email:
-        current_app.logger.debug("Taste profile recompute skipped; queue or user email unavailable")
-        return None
-    try:
-        return enqueue_job(
-            queue,
-            "src.jobs.taste_profile.recompute_taste_profile_job",
-            user_email,
-            job_id=f"taste-profile:{user_id}",
-            ttl=900,
-            result_ttl=900,
-            failure_ttl=86400,
-            retry_intervals=[60, 180, 600],
-        )
-    except Exception:
-        current_app.logger.debug("Taste profile recompute enqueue failed for %s", user_id, exc_info=True)
-        return None
+def _rating_response(repos, user, entity_type, entity_id, rating, *, action, message, status, **metadata):
+    summary = refresh_rating_views(
+        repos, current_app.extensions.get("cache"), current_app.config.get("REDIS_URL"),
+        user, entity_type, entity_id, rating, action=action, **metadata,
+    )
+    return jsonify({"message": message, **summary}), status
 
 
 def _validate_rating_payload(data):
@@ -83,7 +32,7 @@ def _validate_rating_payload(data):
     if entity_type not in ("song", "album", "artist"):
         raise ValidationError({"entityType": ["Tipo de entidad inválido."]})
 
-    if not isinstance(rating, int) or not (1 <= rating <= 10):
+    if type(rating) is not int or not (1 <= rating <= 10):
         raise ValidationError({"rating": ["La calificación debe ser un número entre 1 y 10."]})
 
     name = get_string_field(data, "name", required=False, max_length=200)
@@ -107,29 +56,21 @@ def rate_entity():
         user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             logger.warning("User not found while rating entity")
-            return jsonify({"message": "Usuario no encontrado."}), 404
+            return json_error("Usuario no encontrado.", 404, code="user_not_found")
 
         user_id = user["_id"]
         existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)
         if existing:
             logger.info("User already rated entity")
-            return jsonify({"message": "Ya has calificado esta entidad."}), 400
+            return json_error("Ya has calificado esta entidad.", 400, code="rating_exists")
 
         repos.ratings.create(entity_type, entity_id, user_id, rating, name=name, image=image, artist=artist)
-        _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="create")
-        summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id, user_id)
-        _invalidate_profile_caches(user_id)
-        _enqueue_taste_profile_recompute(user)
-        logger.info("Rating summary recalculated")
-        return jsonify({
-            "message": "Calificación añadida correctamente.",
-            "averageRating": summary["averageRating"],
-            "ratingCount": summary["ratingCount"],
-            "ratingDistribution": summary["ratingDistribution"],
-        }), 201
+        return _rating_response(
+            repos, user, entity_type, entity_id, rating, action="create",
+            message="Calificación añadida correctamente.", status=201, name=name, image=image, artist=artist,
+        )
 
-    except ValidationError:
+    except (ValidationError, RedisError):
         raise
     except Exception:
         logger.exception("Error al añadir calificación")
@@ -147,27 +88,20 @@ def update_rate_entity():
         repos = _get_repos()
         user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
-            return jsonify({"message": "Usuario no encontrado."}), 404
+            return json_error("Usuario no encontrado.", 404, code="user_not_found")
 
         user_id = user["_id"]
         existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)
         if not existing:
-            return jsonify({"message": "Aún no has calificado esta entidad."}), 404
+            return json_error("Aún no has calificado esta entidad.", 404, code="rating_not_found")
 
         repos.ratings.update_rating(entity_type, entity_id, user_id, rating, name=name, image=image, artist=artist)
-        _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=name, image=image, artist=artist, action="update")
-        summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id, user_id)
-        _invalidate_profile_caches(user_id)
-        _enqueue_taste_profile_recompute(user)
-        return jsonify({
-            "message": "Calificación actualizada correctamente.",
-            "averageRating": summary["averageRating"],
-            "ratingCount": summary["ratingCount"],
-            "ratingDistribution": summary["ratingDistribution"],
-        }), 200
+        return _rating_response(
+            repos, user, entity_type, entity_id, rating, action="update",
+            message="Calificación actualizada correctamente.", status=200, name=name, image=image, artist=artist,
+        )
 
-    except ValidationError:
+    except (ValidationError, RedisError):
         raise
     except Exception:
         logger.exception("Error al actualizar calificación")
@@ -184,32 +118,25 @@ def delete_rate_entity():
         entity_id = get_string_field(data, "entityId", max_length=120)
 
         if entity_type not in ("song", "album", "artist"):
-            return jsonify({"message": "Tipo de entidad inválido."}), 400
+            return json_error("Tipo de entidad inválido.", 400, code="validation_error")
 
         repos = _get_repos()
         user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
-            return jsonify({"message": "Usuario no encontrado."}), 404
+            return json_error("Usuario no encontrado.", 404, code="user_not_found")
 
         user_id = user["_id"]
         existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)
         if not existing:
-            return jsonify({"message": "Aún no has calificado esta entidad."}), 404
+            return json_error("Aún no has calificado esta entidad.", 404, code="rating_not_found")
 
         repos.ratings.delete_rating(entity_type, entity_id, user_id)
-        _record_rating_signal(repos, user_id, entity_type, entity_id, 0, action="delete")
-        summary = repos.ratings.summarize_entity(entity_type, entity_id)
-        _invalidate_rating_cache(entity_type, entity_id, user_id)
-        _invalidate_profile_caches(user_id)
-        _enqueue_taste_profile_recompute(user)
-        return jsonify({
-            "message": "Calificación eliminada correctamente.",
-            "averageRating": summary["averageRating"],
-            "ratingCount": summary["ratingCount"],
-            "ratingDistribution": summary["ratingDistribution"],
-        }), 200
+        return _rating_response(
+            repos, user, entity_type, entity_id, 0, action="delete",
+            message="Calificación eliminada correctamente.", status=200,
+        )
 
-    except ValidationError:
+    except (ValidationError, RedisError):
         raise
     except Exception:
         logger.exception("Error al eliminar calificación")
@@ -226,17 +153,17 @@ def get_user_rating():
 
     if not entity_type or not entity_id:
         logger.warning("Missing parameters in get_user_rating request.")
-        return jsonify({"message": "Todos los parámetros son obligatorios."}), 400
+        return json_error("Todos los parámetros son obligatorios.", 400, code="validation_error")
 
     if entity_type not in ("song", "album", "artist"):
         logger.warning("Invalid entityType in get_user_rating request")
-        return jsonify({"message": "Tipo de entidad inválido."}), 400
+        return json_error("Tipo de entidad inválido.", 400, code="validation_error")
 
     repos = _get_repos()
     user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         logger.warning("User not found in get_user_rating request")
-        return jsonify({"message": "Usuario no encontrado."}), 404
+        return json_error("Usuario no encontrado.", 404, code="user_not_found")
 
     user_id = user["_id"]
     existing = repos.ratings.find_user_rating(entity_type, entity_id, user_id)

@@ -11,44 +11,59 @@ Flask API para SongBox. Se conecta a Supabase (Postgres + Storage) vía API REST
 - Sentry, gunicorn, python-dotenv
 - Linter: Ruff (`pyproject.toml`). Tests: unittest
 
-## Setup
+## Desarrollo local
 
-```bash
-python -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env  # editar credenciales
-python -c "from src.app import app; app.run(port=5000)"
+Con las dependencias instaladas en `backend/.venv-local` y `frontend/node_modules`, ejecuta
+desde `backend`:
+
+```sh
+.venv-local/bin/python -m scripts.local_dev dev
 ```
 
-Jobs en background:
+El comando reutiliza los procesos locales disponibles o inicia Supabase, Redis, Flask y
+el worker según sea necesario. Comprueba Postgres mediante PostgREST, Redis y `/readyz`
+antes de iniciar Expo Go en el puerto 8082. Si Metro ya sirve SongBox, muestra la dirección
+del proyecto. Usa `dev --check` para comprobar el entorno sin abrir procesos, o
+`dev --host IP_LOCAL` para elegir una interfaz concreta. Ctrl+C detiene los procesos que
+inició ese comando. Supabase se administra con su propia CLI.
 
-```bash
-rq worker --url "$REDIS_URL" spotify
-```
+Consulta la [guía local de SongBox](../README.md#desarrollo-local) para preparar las
+dependencias por primera vez.
+
+### Vincular Spotify desde Expo Go
+
+1. En el [panel de Spotify para desarrolladores](https://developer.spotify.com/dashboard), crea o abre una app Web API y registra `http://127.0.0.1:5000/callback` como URI de retorno. En [modo de desarrollo](https://developer.spotify.com/documentation/web-api/concepts/quota-modes), el propietario necesita Premium y la cuenta de prueba debe estar autorizada en el panel.
+2. Guarda `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` y `SPOTIFY_REDIRECT_URI=http://127.0.0.1:5000/callback` en `backend/.env.local`. Reinicia el entorno de desarrollo para que lea los valores.
+3. En SongBox, elige **Conectar Spotify** después del registro o desde **Ajustes**. Abre en tu computadora la dirección que te muestra el teléfono e introduce el código. Autoriza Spotify en el navegador y vuelve a SongBox.
+
+`scripts.local_dev dev` inicia el retorno en loopback si la API que usa el teléfono escucha en la IP de la red local. Si inicias los procesos por separado, abre otra terminal en `backend` y ejecuta `.venv-local/bin/python -m scripts.local_dev spotify-callback`. El navegador de la computadora usa el retorno en loopback y el teléfono sigue hablando con Flask por la red local. Para un retorno alojado, registra su URL HTTPS en el panel de Spotify y configura ese mismo valor en `SPOTIFY_REDIRECT_URI`.
 
 ## Estructura
 
 ```
 src/
-├── app.py                 # App Flask + endpoints de auth/search/profile/wrapped/badges/activity
+├── app.py                 # Fábrica Flask y rutas de auth, perfil, wrapped y badges
 ├── config.py              # Configuración (env vars)
 ├── security.py            # Cifrado Fernet de tokens Spotify
 ├── spotify_integration.py # OAuth Spotify + refresh de tokens
 ├── serializers.py         # Serializadores centralizados
 ├── blueprints/            # Endpoints modulares por feature
+│   ├── activity.py         # /activity
 │   ├── billing.py         # RevenueCat webhook + status + admin
 │   ├── comments.py        # CRUD comentarios + replies + reacciones
 │   ├── favorites.py       # Add/remove/list favoritos
-│   ├── mobile.py          # /mobile/home, /mobile/profile/me, /mobile/entity/*
+│   ├── mobile/            # Rutas móviles de Inicio, Perfil, Detalle y Mantenimiento
 │   ├── notifications.py   # Notificaciones
 │   ├── ratings.py         # CRUD ratings
 │   ├── reviews.py         # CRUD reviews
+│   ├── search.py          # /search
 │   ├── social.py          # Follow/unfollow/block
-│   └── spotify_data.py    # Sync, import historial, taste profile, listening dashboard
+│   ├── spotify_data.py    # Sync, import historial, taste profile, listening dashboard
+│   └── videos.py          # /videos
 ├── repositories/          # Patrón repositorio (Supabase)
-├── services/              # Lógica de negocio (spotify_import, entitlements, etc.)
+├── services/              # Búsqueda, catálogo, importación Spotify, permisos Plus
 ├── jobs/                  # RQ jobs (spotify_sync, taste_profile, artist_releases)
-└── utils/                 # api.py (rate_limit, validators), cache.py, perf.py
+└── utils/                 # Validaciones, caché, sesión y métricas
 ```
 
 ## Variables de entorno
