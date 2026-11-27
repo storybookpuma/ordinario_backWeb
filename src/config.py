@@ -22,12 +22,10 @@ class Config:
     PROFILE_IMAGE_MAX_BYTES = int(os.getenv("PROFILE_IMAGE_MAX_BYTES", 5 * 1024 * 1024))
     SPOTIFY_IMPORT_MAX_CONTENT_LENGTH = int(os.getenv("SPOTIFY_IMPORT_MAX_CONTENT_LENGTH", 30 * 1024 * 1024))
     SPOTIFY_IMPORT_BUCKET = os.getenv("SPOTIFY_IMPORT_BUCKET", "spotify-imports")
-    UPLOAD_FOLDER = os.getenv("UPLOAD_FOLDER", "static/uploads/profile_pictures")
     CORS_ORIGINS = _csv_env("CORS_ORIGINS")
     FRONTEND_DEEP_LINK = os.getenv("FRONTEND_DEEP_LINK", "frontsb://login")
     SPOTIFY_STATE_MAX_AGE_SECONDS = int(os.getenv("SPOTIFY_STATE_MAX_AGE_SECONDS", 600))
     SPOTIFY_EXCHANGE_CODE_MINUTES = int(os.getenv("SPOTIFY_EXCHANGE_CODE_MINUTES", 10))
-    CREATE_DB_INDEXES = os.getenv("CREATE_DB_INDEXES", "true").lower() == "true"
     SUPABASE_URL = os.getenv("SUPABASE_URL")
     SUPABASE_PUBLIC_URL = os.getenv("SUPABASE_PUBLIC_URL")
     SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")

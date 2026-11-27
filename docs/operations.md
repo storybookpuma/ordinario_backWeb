@@ -70,6 +70,8 @@ The cron itself has not been provisioned: Render account access is required.
 
 ## Verification
 
+Application startup does not create indexes or other schema objects. Apply the versioned Supabase migrations before booting a new environment. Profile images are written to Supabase Storage; the legacy local uploads directory is not used for new writes.
+
 ```sh
 python -m unittest discover -s tests
 REDIS_TEST_URL=redis://localhost:6379/15 python -m unittest discover -s tests

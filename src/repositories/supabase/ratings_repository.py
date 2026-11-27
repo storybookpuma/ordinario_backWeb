@@ -4,9 +4,6 @@ class SupabaseRatingsRepository:
     def __init__(self, client):
         self.client = client
 
-    def ensure_indexes(self):
-        return None
-
     def find_user_rating(self, entity_type, entity_id, user_id):
         return self._to_app_rating(self.client.select_one(
             self.table,

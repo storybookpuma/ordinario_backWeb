@@ -43,6 +43,5 @@ jobs:
           SECRET_KEY: ci-secret
           SUPABASE_URL: https://example.supabase.co
           SUPABASE_SERVICE_ROLE_KEY: ci-service-role-key
-          CREATE_DB_INDEXES: 'false'
           REDIS_TEST_URL: redis://localhost:6379/15
         run: python -m unittest discover -s tests

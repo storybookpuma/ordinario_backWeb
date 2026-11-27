@@ -1103,11 +1103,6 @@ def create_app(config=None, *, repos=None, cache=None):
     application.register_error_handler(RedisError, handle_cache_unavailable)
     application.register_error_handler(500, handle_unexpected_error)
 
-    if application.config["CREATE_DB_INDEXES"]:
-        repos.ratings.ensure_indexes()
-        repos.reviews.ensure_indexes()
-        repos.music_signals.ensure_indexes()
-
     for blueprint in (
         activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
         ratings.bp, reviews.bp, search.bp, social.bp, spotify_data.bp, spotify_link.bp, videos.bp, core,

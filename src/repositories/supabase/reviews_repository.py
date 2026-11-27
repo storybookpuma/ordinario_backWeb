@@ -4,9 +4,6 @@ class SupabaseReviewsRepository:
     def __init__(self, client):
         self.client = client
 
-    def ensure_indexes(self):
-        return None
-
     def create(self, user_id, entity_type, entity_id, review_text, spotify_id=None, rating_id=None, language=None):
         return self._to_app_review(self.client.insert_one(self.table, {
             "user_id": str(user_id),

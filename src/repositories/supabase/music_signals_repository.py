@@ -7,9 +7,6 @@ class SupabaseMusicSignalsRepository:
     def __init__(self, client):
         self.client = client
 
-    def ensure_indexes(self):
-        return None
-
     def create(self, user_id, source, signal_type, entity_type, entity_id=None, spotify_id=None, strength=1, metadata=None, import_batch_id=None, occurred_at=None):
         payload = {
             "user_id": str(user_id),
@@ -25,9 +22,6 @@ class SupabaseMusicSignalsRepository:
         if occurred_at is not None:
             payload["occurred_at"] = occurred_at
         return self.client.insert_one(self.table, payload)
-
-    def insert_many(self, payloads):
-        return self.client.insert_many(self.table, payloads, returning=False)
 
     def stage_import(self, payloads):
         return self.client.insert_many("spotify_import_staging", payloads, returning=False)

@@ -9,7 +9,6 @@ os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
-os.environ.setdefault("CREATE_DB_INDEXES", "false")
 
 TIMESTAMP = "2026-01-01T10:00:00+00:00"
 A = "10000000-0000-0000-0000-000000000001"

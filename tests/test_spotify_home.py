@@ -161,7 +161,7 @@ class MobileHomeRankingTests(unittest.TestCase):
         repos.music_entities.find.side_effect = AssertionError("Per-track catalog calls are not allowed")
 
         app = app_module.create_app(
-            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None, "CREATE_DB_INDEXES": False},
+            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None},
             repos=repos, cache=TimedCache(),
         )
         with app.app_context():
@@ -212,7 +212,7 @@ class MobileHomeRankingTests(unittest.TestCase):
         repos.ratings.top_rated.side_effect = TimeoutError("rankings temporarily unavailable")
         cache = TimedCache()
         app = app_module.create_app(
-            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None, "CREATE_DB_INDEXES": False},
+            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None},
             repos=repos, cache=cache,
         )
         with app.app_context():

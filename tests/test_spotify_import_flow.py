@@ -8,11 +8,13 @@ import zipfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from src.repositories.supabase.music_signals_repository import SupabaseMusicSignalsRepository
+from src.repositories.supabase.spotify_sync_snapshots_repository import SupabaseSpotifyImportBatchesRepository
+
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
-os.environ.setdefault("CREATE_DB_INDEXES", "false")
 
 
 def history_zip(entries):
@@ -40,16 +42,49 @@ class ImportServiceTests(unittest.TestCase):
         )
         self.repos.spotify_import_batches.create.return_value = {"id": "batch-1"}
 
-    def test_valid_replace_publishes_batch_without_preemptive_delete(self):
-        from src.services.spotify_import import import_spotify_history
+    def test_valid_replace_stages_each_chunk_and_publishes_once_through_rpc(self):
+        from src.services import spotify_import
 
-        result = import_spotify_history(self.repos, "user-1", filename="history.json", file_bytes=valid_play())
-        self.assertEqual(result["processed"], 1)
-        self.repos.music_signals.stage_import.assert_called_once()
-        self.repos.music_signals.insert_many.assert_not_called()
-        self.repos.spotify_import_batches.finish_import.assert_called_once()
-        self.assertEqual(self.repos.spotify_import_batches.finish_import.call_args.kwargs, {"replace": True})
-        self.repos.music_signals.delete_import_batch.assert_not_called()
+        transport = MagicMock()
+        transport.insert_one.return_value = {"id": "batch-1"}
+        self.repos.music_signals = SupabaseMusicSignalsRepository(transport)
+        self.repos.spotify_import_batches = SupabaseSpotifyImportBatchesRepository(transport)
+        published = ["existing-track"]
+        staged = []
+
+        def stage(table, rows, *, returning):
+            self.assertEqual(table, "spotify_import_staging")
+            self.assertIs(returning, False)
+            self.assertEqual(published, ["existing-track"])
+            self.assertTrue(all(row["user_id"] == "user-1" and row["import_batch_id"] == "batch-1" for row in rows))
+            staged.extend(row["spotify_id"] for row in rows)
+
+        def finalize(name, args):
+            self.assertEqual(name, "finish_spotify_history_import")
+            self.assertEqual(args["p_user_id"], "user-1")
+            self.assertEqual(args["p_batch_id"], "batch-1")
+            self.assertIs(args["p_replace"], True)
+            self.assertEqual(args["p_processed"], 2)
+            self.assertEqual(published, ["existing-track"])
+            self.assertEqual(staged, ["song-1", "song-2"])
+            published[:] = staged
+            staged.clear()
+
+        transport.insert_many.side_effect = stage
+        transport.rpc.side_effect = finalize
+        entries = json.loads(valid_play())
+        entries += [{**entries[0], "spotify_track_uri": "spotify:track:song-2"}]
+        with patch.object(spotify_import, "SIGNAL_CHUNK_SIZE", 1):
+            result = spotify_import.import_spotify_history(
+                self.repos, "user-1", filename="history.json", file_bytes=json.dumps(entries).encode(),
+            )
+
+        self.assertEqual(result["processed"], 2)
+        self.assertEqual(published, ["song-1", "song-2"])
+        self.assertEqual(staged, [])
+        self.assertEqual(transport.insert_many.call_count, 2)
+        transport.rpc.assert_called_once()
+        transport.delete_where.assert_not_called()
 
     def test_bad_json_after_staging_keeps_previous_history(self):
         from src.services.spotify_import import import_spotify_history
