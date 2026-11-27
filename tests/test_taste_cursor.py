@@ -3,7 +3,6 @@ import unittest
 from unittest.mock import MagicMock
 from uuid import UUID
 
-from src.blueprints.mobile.profile import _build_taste_wall_payload
 from src.repositories.supabase.music_signals_repository import SupabaseMusicSignalsRepository
 from src.utils.cache import TimedCache
 from src.utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
@@ -16,7 +15,12 @@ class TasteWallCursorTests(unittest.TestCase):
         self.transport = MagicMock()
         self.repos = MagicMock()
         self.repos.music_signals = SupabaseMusicSignalsRepository(self.transport)
-        self.repos.users.find_basic_by_identity.return_value = {"_id": "viewer"}
+        self.user = {"_id": "viewer", "username": "synthetic", "following": []}
+        self.repos.users.find_basic_by_identity.return_value = self.user
+        self.repos.users.find_session_by_identity.return_value = self.user
+        self.repos.users.social_counts_for.return_value = {"followers": 0, "following": 0}
+        self.repos.favorites.list_for_user.return_value = []
+        self.repos.favorites.count_for_user.return_value = 0
         app_module = importlib.import_module("src.app")
         self.app = app_module.create_app({"TESTING": True}, repos=self.repos, cache=TimedCache())
         self.client = self.app.test_client()
@@ -61,6 +65,66 @@ class TasteWallCursorTests(unittest.TestCase):
     def test_profile_initial_taste_wall_cursor_matches_paginated_contract(self):
         first = [self.row(i, self.stamp) for i in reversed(range(1, 52))]
         self.transport.select.return_value = first
-        payload = _build_taste_wall_payload(self.repos, "viewer")
+        result = self.client.get("/mobile/profile/me", headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        payload = result.json["tasteWall"]
         self.assertEqual(payload["nextCursor"], encode_timestamp_cursor(self.stamp, first[49]["id"]))
         self.assertTrue(payload["hasMore"])
+
+    def test_both_taste_wall_routes_preserve_their_complete_item_contracts(self):
+        def signal(index, entity_type, entity_id, source, strength, metadata, **extra):
+            return {
+                "id": str(UUID(int=index)), "occurred_at": self.stamp,
+                "entity_type": entity_type, "entity_id": entity_id, "source": source,
+                "signal_type": "review", "strength": strength, "metadata": metadata, **extra,
+            }
+
+        self.transport.select.return_value = [
+            signal(8, "song", "shared", "songbox", .3, {"name": "Recent song"}),
+            signal(7, "album", "album-2", "spotify_api", .6, {"album": "Album label"}),
+            signal(6, "song", "shared", "songbox", .9, {"name": "Pinned song"}),
+            signal(5, "profile", "ignored", "songbox", 1, {}),
+            signal(4, "artist", "artist-4", "songbox", .6, {"name": "Artist label"}, signalType="rating"),
+            signal(3, "song", None, "spotify_import", .2, {"album": "Track album"}, spotifyId="spotify-3"),
+            signal(2, "song", None, "spotify_import", .1, {}, spotify_id="spotify-2"),
+        ]
+
+        common = {
+            "currentEra": "Track diary era", "totalSignals": 7, "dominantType": "Songs",
+            "sourceCounts": {"songbox": 4, "spotify_api": 1, "spotify_import": 2},
+            "hasMore": False, "nextCursor": None,
+        }
+
+        def expected(*, profile):
+            def item(kind, id_, name, source, strength, signal_type="review"):
+                result = {
+                    "entityType": kind, "entityId": id_, "name": name, "image": None,
+                    "artist": None, "source": source, "signalType": signal_type,
+                }
+                if not profile:
+                    result["strength"] = strength
+                return result
+
+            album = item("album", "album-2", "Album label" if profile else "album-2", "spotify_api", .6)
+            artist = item("artist", "artist-4", "Artist label", "songbox", .6, "rating")
+            track = item("song", "spotify-3", "Track album" if profile else None, "spotify_import", .2)
+            return {
+                **common,
+                "pinnedItems": [item("song", "shared", "Pinned song", "songbox", .9), album, artist, track],
+                "recentItems": [item("song", "shared", "Recent song", "songbox", .3), album, artist, track],
+            }
+
+        standalone = self.client.get("/taste/wall", headers=self.headers)
+        embedded = self.client.get("/mobile/profile/me", headers=self.headers)
+        self.assertEqual((standalone.status_code, embedded.status_code), (200, 200))
+        self.assertEqual(standalone.json, expected(profile=False))
+        self.assertEqual(embedded.json["tasteWall"], expected(profile=True))
+
+    def test_empty_taste_wall_matches_for_both_routes(self):
+        self.transport.select.return_value = []
+        expected = {
+            "currentEra": "Building a taste archive", "totalSignals": 0, "dominantType": "None yet",
+            "pinnedItems": [], "recentItems": [], "sourceCounts": {}, "nextCursor": None, "hasMore": False,
+        }
+        self.assertEqual(self.client.get("/taste/wall", headers=self.headers).json, expected)
+        self.assertEqual(self.client.get("/mobile/profile/me", headers=self.headers).json["tasteWall"], expected)

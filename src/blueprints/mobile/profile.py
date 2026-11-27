@@ -1,4 +1,3 @@
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from flask import current_app, jsonify
@@ -6,7 +5,7 @@ from flask_jwt_extended import jwt_required
 
 from ...services.entitlements import is_plus_user
 from ...services.profile_counts import build_profile_counts
-from ...utils.timestamp_cursor import encode_timestamp_cursor
+from ...services.taste_wall import build_taste_wall_payload
 from ...utils.api import internal_error, rate_limit
 from ...utils.cache import MOBILE_CACHE_VERSION
 from ...utils.perf import elapsed_ms, log_perf, now_ms
@@ -37,83 +36,6 @@ def _spotify_sync_state(user):
     }
 
 
-def _normalize_signal(signal):
-    metadata = signal.get("metadata") or {}
-    return {
-        "source": signal.get("source"),
-        "signalType": signal.get("signalType") or signal.get("signal_type"),
-        "entityType": signal.get("entityType") or signal.get("entity_type"),
-        "entityId": signal.get("entityId") or signal.get("entity_id"),
-        "spotifyId": signal.get("spotifyId") or signal.get("spotify_id"),
-        "strength": float(signal.get("strength") or 0),
-        "occurredAt": str(signal.get("occurredAt") or signal.get("occurred_at") or ""),
-        "metadata": metadata,
-    }
-
-
-def _signal_to_item(signal):
-    metadata = signal.get("metadata") or {}
-    return {
-        "entityType": signal.get("entityType"),
-        "entityId": signal.get("entityId") or signal.get("spotifyId"),
-        "name": metadata.get("name") or metadata.get("album") or signal.get("entityId"),
-        "image": metadata.get("image"),
-        "artist": metadata.get("artist"),
-        "source": signal.get("source"),
-        "signalType": signal.get("signalType"),
-    }
-
-
-def _build_taste_wall_payload(repos, user_id, limit=50, cursor=None):
-    rows = repos.music_signals.recent_for_user_cursor(user_id, limit=limit + 1, cursor=cursor)
-    page_rows = rows[:limit]
-    normalized = [_normalize_signal(signal) for signal in page_rows]
-    type_counts = Counter(signal["entityType"] for signal in normalized if signal.get("entityType") in ("song", "album", "artist"))
-    top_type = type_counts.most_common(1)[0][0] if type_counts else None
-    current_era = {
-        "song": "Track diary era",
-        "album": "Album mode",
-        "artist": "Artist deep-dive era",
-    }.get(top_type, "Building a taste archive")
-
-    seen = set()
-    pinned = []
-    for signal in sorted(normalized, key=lambda item: item.get("strength") or 0, reverse=True):
-        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
-        if key in seen or signal.get("entityType") not in ("song", "album", "artist"):
-            continue
-        seen.add(key)
-        pinned.append(_signal_to_item(signal))
-        if len(pinned) == 4:
-            break
-
-    recent = []
-    seen_recent = set()
-    for signal in normalized:
-        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
-        if key in seen_recent or signal.get("entityType") not in ("song", "album", "artist"):
-            continue
-        seen_recent.add(key)
-        recent.append(_signal_to_item(signal))
-        if len(recent) == 6:
-            break
-
-    next_cursor = None
-    if len(rows) > limit and page_rows:
-        next_cursor = encode_timestamp_cursor(page_rows[-1]["occurred_at"], page_rows[-1]["id"])
-
-    return {
-        "currentEra": current_era,
-        "totalSignals": len(normalized),
-        "dominantType": top_type.capitalize() + "s" if top_type else "None yet",
-        "pinnedItems": pinned,
-        "recentItems": recent,
-        "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
-        "nextCursor": next_cursor,
-        "hasMore": bool(next_cursor),
-    }
-
-
 def _build_mobile_profile_payload(repos, user):
     user_id = str(user["_id"])
     favorites = repos.favorites.list_for_user(user)
@@ -128,7 +50,7 @@ def _build_mobile_profile_payload(repos, user):
             "lastSpotifySyncAt": user.get("last_spotify_sync_at"),
         },
         "favorites": favorites,
-        "tasteWall": _build_taste_wall_payload(repos, user_id, limit=50),
+        "tasteWall": build_taste_wall_payload(repos, user_id, profile_preview=True),
         "followingUsers": following_users,
         "stats": build_profile_counts(repos, user_id),
         "sync": _spotify_sync_state(user),

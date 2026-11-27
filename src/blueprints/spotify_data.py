@@ -1,4 +1,4 @@
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from flask import Blueprint, jsonify, current_app, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
@@ -8,7 +8,8 @@ import uuid
 
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
-from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
+from ..utils.timestamp_cursor import parse_timestamp_cursor
+from ..services.taste_wall import build_taste_wall_payload
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
 from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
@@ -606,80 +607,9 @@ def taste_wall():
         log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=True)
         return jsonify(cached), 200
 
-    signal_rows = repos.music_signals.recent_for_user_cursor(user["_id"], limit=limit + 1, cursor=cursor)
-    has_more = len(signal_rows) > limit
-    signals = signal_rows[:limit]
-    normalized = [_normalize_signal(signal) for signal in signals]
-
-    type_counts = Counter(signal["entityType"] for signal in normalized if signal.get("entityType") in ("song", "album", "artist"))
-    top_type = type_counts.most_common(1)[0][0] if type_counts else None
-    current_era = {
-        "song": "Track diary era",
-        "album": "Album mode",
-        "artist": "Artist deep-dive era",
-    }.get(top_type, "Building a taste archive")
-
-    seen = set()
-    pinned = []
-    for signal in sorted(normalized, key=lambda item: item.get("strength") or 0, reverse=True):
-        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
-        if key in seen or signal.get("entityType") not in ("song", "album", "artist"):
-            continue
-        seen.add(key)
-        pinned.append(_signal_to_item(signal))
-        if len(pinned) == 4:
-            break
-
-    recent = []
-    seen_recent = set()
-    for signal in normalized:
-        key = f"{signal.get('entityType')}:{signal.get('entityId')}"
-        if key in seen_recent or signal.get("entityType") not in ("song", "album", "artist"):
-            continue
-        seen_recent.add(key)
-        recent.append(_signal_to_item(signal))
-        if len(recent) == 6:
-            break
-
-    payload = {
-        "currentEra": current_era,
-        "totalSignals": len(normalized),
-        "dominantType": top_type.capitalize() + "s" if top_type else "None yet",
-        "pinnedItems": pinned,
-        "recentItems": recent,
-        "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
-        "nextCursor": encode_timestamp_cursor(signals[-1]["occurred_at"], signals[-1]["id"]) if has_more else None,
-        "hasMore": has_more,
-    }
+    payload = build_taste_wall_payload(repos, user["_id"], limit=limit, cursor=cursor)
     if cache:
         cache.set(cache_key, payload, ttl=120)
-    log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=False, count=len(recent), has_more=has_more)
+    log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=False,
+             count=len(payload["recentItems"]), has_more=payload["hasMore"])
     return jsonify(payload), 200
-
-
-def _normalize_signal(signal):
-    metadata = signal.get("metadata") or {}
-    return {
-        "source": signal.get("source"),
-        "signalType": signal.get("signalType") or signal.get("signal_type"),
-        "entityType": signal.get("entityType") or signal.get("entity_type"),
-        "entityId": signal.get("entityId") or signal.get("entity_id"),
-        "spotifyId": signal.get("spotifyId") or signal.get("spotify_id"),
-        "strength": float(signal.get("strength") or 0),
-        "occurredAt": str(signal.get("occurredAt") or signal.get("occurred_at") or ""),
-        "metadata": metadata,
-    }
-
-
-def _signal_to_item(signal):
-    metadata = signal.get("metadata") or {}
-    return {
-        "entityType": signal.get("entityType"),
-        "entityId": signal.get("entityId") or signal.get("spotifyId"),
-        "name": metadata.get("name") or signal.get("entityId"),
-        "image": metadata.get("image"),
-        "artist": metadata.get("artist"),
-        "source": signal.get("source"),
-        "signalType": signal.get("signalType"),
-        "strength": signal.get("strength"),
-    }

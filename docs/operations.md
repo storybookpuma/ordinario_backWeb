@@ -47,6 +47,12 @@
 - Spotify link/unlink, sync and import invalidate per-user view caches after writing. Verify both API and worker point to the same Redis instance in staging. Unlink does not delete imported history.
 - Use a provider fixture to check that search still returns local matches when Spotify is unavailable. Local and provider offsets are supported, but a result mixing the two sources is not a frozen snapshot across pages.
 
+## API and local-data compatibility
+
+- Taste Wall shares selection, deduplication, counts and cursor logic across `GET /taste/wall` and `/mobile/profile/me`. The standalone API still includes item `strength`. The profile preview still omits it and uses album metadata as a fallback name. Do not merge these public response shapes.
+- Before retiring a route absent from the current app (for example `/taste/wall`, `/reviews` or `/get_user_rating`) identify its older clients, scripts and external callers. Inspect aggregate, route-only usage over the supported client window without logging user data, publish a replacement and deprecation window, and verify the previous supported app release. Low traffic alone does not prove that a webhook, cron route or auth callback is obsolete.
+- Keep search response aliases, the legacy Home cache reader and navigation aliases until an upgrade from a supported previous installation is tested. Keep applied migration history; retire neither a bootstrap alias nor compatibility paths based on an internal reference search alone.
+
 ## SongBox Plus / RevenueCat
 
 Apply `202611270003_reconcile_revenuecat_entitlements.sql` before releasing this backend. The RPC is service-role only. Set `REVENUECAT_WEBHOOK_AUTH_KEY`, a RevenueCat v1 secret API key in `REVENUECAT_API_KEY`, and the exact entitlement identifier in `REVENUECAT_PLUS_ENTITLEMENT_ID` (default `plus`). Confirm the webhook URL is `/billing/webhook/revenuecat` and that the app identifies customers with their SongBox UUID. Never use real customer IDs in local fixtures.
