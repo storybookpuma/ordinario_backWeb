@@ -58,16 +58,22 @@ class SupabaseMusicEntitiesRepository:
     def search(self, entity_type, query, limit=10, offset=0):
         if not query:
             return []
-        rows_by_id = {}
-        for filters in ({"name_ilike": f"%{query}%"}, {"artist_ilike": f"%{query}%"}):
-            rows = self.client.select(
-                self.table,
-                entity_type=entity_type,
-                order="updated_at.desc",
-                limit=limit,
-                offset=offset,
-                **filters,
-            )
-            for row in rows:
-                rows_by_id[row.get("spotify_id")] = row
-        return list(rows_by_id.values())[:limit]
+        # One ordered union so offset applies to the unique catalog, not each branch.
+        # Quotes and backslashes must be escaped inside PostgREST logical filters.
+        escaped = query.replace("\\", "\\\\").replace('"', '\\"')
+        pattern = f'"%{escaped}%"'
+        return self.client.select(
+            self.table,
+            entity_type=entity_type,
+            order="updated_at.desc,spotify_id.asc",
+            limit=limit,
+            offset=offset,
+            raw_filters={"or": f"(name.ilike.{pattern},artist.ilike.{pattern})"},
+        )
+
+    def insert_search_cards(self, payloads):
+        # Search rows have limited metadata. Do not overwrite full existing records.
+        return self.client.upsert_many(
+            self.table, payloads, on_conflict="entity_type,spotify_id",
+            ignore_duplicates=True, returning=False,
+        )

@@ -9,7 +9,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from ..security import encrypt_token
 from ..spotify_integration import create_spotify_oauth, get_spotify_redirect_uri
 from ..utils.api import get_json_body, get_string_field, internal_error, json_error, rate_limit
-from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, invalidate_user_profile_caches, invalidate_user_session_caches
+from ..utils.cache import invalidate_spotify_view_caches
 from ..utils.session import get_cache, get_repositories
 
 bp = Blueprint("spotify_link", __name__)
@@ -156,11 +156,6 @@ def link_status():
     except Exception:
         logger.exception("Could not save Spotify credentials")
         return internal_error("No se pudo guardar la conexión con Spotify.")
-    invalidate_after_write(
-        "Spotify connection",
-        lambda: invalidate_user_session_caches(cache, email=updated[0].get("email"), user_id=user_id),
-        lambda: invalidate_user_home_caches(cache, user_id),
-        lambda: invalidate_user_profile_caches(cache, user_id),
-    )
+    invalidate_spotify_view_caches(cache, user_id, email=updated[0].get("email"), operation="Spotify connection")
     cache.set(attempt_key, {"user_id": user_id, "subject": claimed["subject"], "status": "connected"}, ttl=60)
     return jsonify({"status": "connected"}), 200

@@ -184,7 +184,7 @@ class ScalabilityTests(unittest.TestCase):
 
         with (
             patch.object(search, "get_valid_spotify_token", side_effect=lambda user_id, _users: user_id),
-            patch.object(search, "spotify_search_results", side_effect=lambda _kind, _query, _limit, token: [
+            patch.object(search, "spotify_search_results", side_effect=lambda _kind, _query, _limit, token, **_kwargs: [
                 {"id": token, "name": "Track name"},
             ]) as spotify,
         ):

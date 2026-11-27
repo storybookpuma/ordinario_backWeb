@@ -14,12 +14,11 @@ def _get_repos():
     return current_app.extensions["repositories"]
 
 
-def _serialize_review(review, repos=None):
+def _serialize_review(review, user=None):
     if not review:
         return None
 
     user_id = str(review.get("userId") or review.get("user_id") or "")
-    user = repos.users.find_by_id(user_id) if repos and user_id else None
     return {
         "id": str(review.get("_id") or review.get("id")),
         "userId": user_id,
@@ -36,6 +35,20 @@ def _serialize_review(review, repos=None):
         "createdAt": str(review.get("createdAt") or ""),
         "updatedAt": str(review.get("updatedAt") or ""),
     }
+
+
+def _serialize_reviews(reviews, users):
+    author_ids = list(dict.fromkeys(
+        str(review.get("userId") or review.get("user_id") or "") for review in reviews
+    ))
+    authors = {
+        str(author.get("_id") or author.get("id")): author
+        for author in users.find_many_by_ids([author_id for author_id in author_ids if author_id])
+    } if any(author_ids) else {}
+    return [
+        _serialize_review(review, authors.get(str(review.get("userId") or review.get("user_id") or "")))
+        for review in reviews
+    ]
 
 
 @bp.route("/reviews", methods=["POST"])
@@ -72,7 +85,7 @@ def create_review():
         if cache:
             cache.delete_prefix(f"taste_wall:{user['_id']}:")
         safe_recompute_taste_profile(repos, user, logger)
-        return jsonify({"review": _serialize_review(review, repos)}), 201
+        return jsonify({"review": _serialize_review(review, user)}), 201
 
     except ValidationError:
         raise
@@ -96,7 +109,7 @@ def list_reviews():
 
         repos = _get_repos()
         reviews = repos.reviews.list_for_entity(entity_type, entity_id, limit=limit)
-        return jsonify({"reviews": [_serialize_review(review, repos) for review in reviews]}), 200
+        return jsonify({"reviews": _serialize_reviews(reviews, repos.users)}), 200
 
     except ValidationError:
         raise
@@ -116,4 +129,4 @@ def list_profile_reviews():
 
     limit = get_int_arg("limit", default=10, minimum=1, maximum=50)
     reviews = repos.reviews.list_for_user(user["_id"], limit=limit)
-    return jsonify({"reviews": [_serialize_review(review, repos) for review in reviews]}), 200
+    return jsonify({"reviews": [_serialize_review(review, user) for review in reviews]}), 200

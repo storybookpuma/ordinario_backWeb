@@ -18,7 +18,7 @@ MOBILE_HOME_CACHE_VERSION = "v12"
 
 
 def mobile_entity_public_cache_key(entity_type, entity_id):
-    return f"mobile:entity_public:{MOBILE_CACHE_VERSION}:{entity_type}:{entity_id}"
+    return f"mobile:entity_public:v10:{entity_type}:{entity_id}"
 
 
 def mobile_home_cache_key(user_id):
@@ -180,4 +180,21 @@ def invalidate_user_home_caches(cache, user_id):
 def invalidate_user_profile_caches(cache, user_id):
     if not cache or not user_id:
         return
-    cache.delete(f"mobile:profile:v9:{user_id}")
+    cache.delete(f"mobile:profile:{MOBILE_CACHE_VERSION}:{user_id}")
+
+
+
+def invalidate_spotify_view_caches(cache, user_id, *, email=None, operation="Spotify change"):
+    """Evict per-user views after persisted changes, not external tokens or locks."""
+    if not cache or not user_id:
+        return
+    invalidate_after_write(
+        operation,
+        lambda: invalidate_user_session_caches(cache, email=email, user_id=user_id),
+        lambda: invalidate_user_home_caches(cache, user_id),
+        lambda: invalidate_user_profile_caches(cache, user_id),
+        lambda: cache.delete(f"premium_dashboard:{user_id}"),
+        lambda: cache.delete(f"premium_taste_profile:{user_id}"),
+        lambda: cache.delete_prefix(f"mobile:premium:{MOBILE_CACHE_VERSION}:{user_id}:"),
+        lambda: cache.delete_prefix(f"taste_wall:{user_id}:"),
+    )

@@ -239,17 +239,24 @@ class ImportStatusTests(unittest.TestCase):
 
     def test_worker_downloads_stream_and_cleans_up(self):
         from src.jobs.spotify_import import run_spotify_import_job
-        from src.blueprints import spotify_data
-        from src.services import spotify_import as importer
+        from src.services import spotify_import as importer, taste_profile
 
         self.storage.download_storage_stream.return_value = tempfile.SpooledTemporaryFile(max_size=100)
         self.storage.download_storage_stream.return_value.write(valid_play())
         self.storage.download_storage_stream.return_value.seek(0)
         self.app.extensions["repositories"].users.find_basic_by_id = lambda _: {"_id": "user-1"}
+        from src.utils.cache import mobile_home_cache_key
+        cache = self.app.extensions["cache"]
+        stale_key = mobile_home_cache_key("user-1")
+        unrelated_key = mobile_home_cache_key("other")
+        cache.set(stale_key, "stale")
+        cache.set(unrelated_key, "retained")
         with patch.object(importer, "import_spotify_history", return_value={"processed": 1}) as process, \
-                patch.object(spotify_data, "safe_recompute_taste_profile"):
+                patch.object(taste_profile, "safe_recompute_taste_profile"):
             result = run_spotify_import_job("user-1", "history.json", "user-1/file", "replace")
         self.assertEqual(result["processed"], 1)
+        self.assertIsNone(cache.get(stale_key))
+        self.assertEqual(cache.get(unrelated_key), "retained")
         self.assertTrue(hasattr(process.call_args.kwargs["file_bytes"], "read"))
         self.storage.delete_storage.assert_called_once_with("spotify-imports", "user-1/file")
 

@@ -64,7 +64,12 @@ class SpotifyLinkTests(unittest.TestCase):
         self.oauth.get_access_token.assert_called_once_with("spotify-code", as_dict=True, check_cache=False)
         self.repos.users.update_by_id.assert_not_called()
         self.assertEqual(self.status(attempt, self.other).status_code, 404)
+        cache = self.app.extensions["cache"]
+        cache.set("premium_dashboard:viewer", "stale")
+        cache.set("premium_dashboard:other", "retained")
         self.assertEqual(self.status(attempt).json, {"status": "connected"})
+        self.assertIsNone(cache.get("premium_dashboard:viewer"))
+        self.assertEqual(cache.get("premium_dashboard:other"), "retained")
         self.assertEqual(self.status(attempt).json, {"status": "connected"})
         self.repos.users.update_by_id.assert_called_once_with("viewer", {"$set": {
             "spotify_access_token": "encrypted-access", "spotify_refresh_token": "encrypted-refresh", "spotify_token_expires_at": 9999,

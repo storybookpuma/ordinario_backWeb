@@ -100,6 +100,35 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.json()
 
+    def count_exact(self, table, *, columns="id", **filters):
+        self._validate_table(table)
+        response = self.session.head(
+            f"{self.base_url}/{table}",
+            headers={**self.headers, "Prefer": "count=exact"},
+            params={**self._eq_filters(filters), "select": columns, "limit": "1"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        # Content-Range includes the unpaginated total even with limit=1.
+        return int(response.headers["Content-Range"].rsplit("/", 1)[1])
+
+    def iter_created_range(self, table, user_id, start, end, *, columns, batch_size=500):
+        if table not in ("ratings", "favorites"):
+            raise ValueError("Unsupported table for monthly history")
+        filters = {"and": f"(created_at.gte.{start.isoformat()},created_at.lt.{end.isoformat()})"}
+        while True:
+            rows = self.select(
+                table, user_id=str(user_id), columns=columns, limit=batch_size,
+                order="created_at.desc,id.desc", raw_filters=filters,
+            )
+            if not rows:
+                break
+            yield from rows
+            # Continue until empty, even if the server caps pages below batch_size.
+            last = rows[-1]
+            created, row_id = last["created_at"], last["id"]
+            filters["or"] = f"(created_at.lt.{created},and(created_at.eq.{created},id.lt.{row_id}))"
+
     def insert_one(self, table, payload):
         self._validate_table(table)
         response = self.session.post(

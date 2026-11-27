@@ -9,7 +9,7 @@ import uuid
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
-from ..utils.cache import invalidate_user_profile_caches
+from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
@@ -21,16 +21,6 @@ bp = Blueprint("spotify_data", __name__)
 
 def _get_repos():
     return current_app.extensions["repositories"]
-
-
-def _invalidate_premium_caches(user_id):
-    cache = current_app.extensions.get("cache")
-    if not cache:
-        return
-    cache.delete(f"premium_dashboard:{user_id}")
-    cache.delete(f"premium_taste_profile:{user_id}")
-    cache.delete_prefix(f"mobile:premium:v9:{user_id}:")
-    invalidate_user_profile_caches(cache, user_id)
 
 
 def _require_plus_user(user):
@@ -305,11 +295,11 @@ def perform_spotify_sync(repos, user_identity, cache=None, force=False):
     repos.spotify_sync_snapshots.complete(snapshot_id, sum(processed.values()))
     repos.users.update_by_id(user_id, {"$set": {"last_spotify_sync_at": now}})
     user = repos.users.find_by_id(user_id) or user
-    if cache:
-        cache.delete_prefix(f"taste_wall:{user_id}:")
-        cache.delete(_sync_lock_key(user_id))
-    _invalidate_premium_caches(user_id)
     safe_recompute_taste_profile(repos, user, logger)
+    cache = cache if cache is not None else current_app.extensions.get("cache")
+    invalidate_spotify_view_caches(cache, user_id, email=user.get("email"), operation="Spotify sync")
+    if cache:
+        invalidate_after_write("Spotify sync lock release", lambda: cache.delete(_sync_lock_key(user_id)))
     return {"message": "Spotify sync completed.", "processed": dict(processed), "lastSpotifySyncAt": now}
 
 
@@ -471,11 +461,10 @@ def spotify_import():
             file_bytes=upload.stream,
             mode=mode,
         )
-        cache = current_app.extensions.get("cache")
-        if cache:
-            cache.delete_prefix(f"taste_wall:{user['_id']}:")
-        _invalidate_premium_caches(user["_id"])
         safe_recompute_taste_profile(repos, user, logger)
+        invalidate_spotify_view_caches(
+            current_app.extensions.get("cache"), user["_id"], email=user.get("email"), operation="Spotify import",
+        )
         return jsonify({"message": "Importación completada.", **result}), 201
     except ValueError as error:
         return jsonify({"message": str(error)}), 400
@@ -587,7 +576,9 @@ def premium_taste_profile_recompute():
     if plus_error:
         return plus_error
     profile = recompute_taste_profile(repos, user)
-    _invalidate_premium_caches(user["_id"])
+    invalidate_spotify_view_caches(
+        current_app.extensions.get("cache"), user["_id"], email=user.get("email"), operation="taste profile recompute",
+    )
     return jsonify({"message": "Taste profile recalculado.", "profile": profile}), 200
 
 

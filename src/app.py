@@ -20,8 +20,9 @@ from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri,
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit
 from .utils.perf import now_ms, elapsed_ms, log_perf
-from .utils.cache import create_cache, invalidate_user_session_caches
+from .utils.cache import create_cache, invalidate_spotify_view_caches, invalidate_user_session_caches
 from .utils.session import get_session_user
+from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
 from .serializers import serialize_current_user, serialize_public_profile
 from .security import encrypt_token
 from flask_cors import CORS
@@ -401,7 +402,9 @@ def spotify_callback():
             }}
         )
 
-        invalidate_user_cache(user["email"], user["_id"])
+        invalidate_spotify_view_caches(
+            current_app.extensions.get("cache"), user["_id"], email=user.get("email"), operation="Spotify callback",
+        )
         exchange_code = create_spotify_exchange_code(user["_id"], payload["verifier_hash"])
 
         # Redirigir al frontend utilizando un deep link
@@ -551,6 +554,9 @@ def unlink_spotify():
             'spotify_refresh_token': None,
             'spotify_token_expires_at': None,
         }}
+    )
+    invalidate_spotify_view_caches(
+        current_app.extensions.get("cache"), user_id, email=user.get("email"), operation="Spotify unlink",
     )
     updated_user = users_repository.find_by_id(user_id) or user
     return jsonify({'message': 'Spotify desvinculado.', 'user': serialize_current_user(updated_user)}), 200
@@ -984,141 +990,27 @@ def monthly_wrapped():
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     month_param = request.args.get("month")
-    now = datetime.now(timezone.utc)
     try:
-        if month_param:
-            target_date = datetime.strptime(month_param, "%Y-%m")
-            target_year = target_date.year
-            target_month = target_date.month
-        else:
-            target_year = now.year
-            target_month = now.month
+        start = (
+            datetime.strptime(month_param, "%Y-%m").replace(tzinfo=timezone.utc)
+            if month_param
+            else datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        )
+        if not (2 <= start.year <= 9998):
+            raise ValueError("Month outside supported range")
     except ValueError:
         return json_error("Formato de mes inválido. Usa YYYY-MM.", 400, code="invalid_month")
 
     user_id = str(current_user["_id"])
-    cache_key = f"wrapped:monthly:{user_id}:{target_year:04d}-{target_month:02d}"
-    cached = current_app.extensions["cache"].get(cache_key)
+    cache = current_app.extensions["cache"]
+    cache_key = f"{wrapped_cache_prefix(user_id)}{start:%Y-%m}"
+    cached = cache.get(cache_key)
     if cached is not None:
         return jsonify(cached), 200
 
-    def is_target_month(value):
-        ts = parse_timestamp(value)
-        if not ts:
-            return False
-        return ts.year == target_year and ts.month == target_month
-
-    def normalize_rating(row):
-        return {
-            "entityType": row.get("entity_type") or row.get("entityType"),
-            "entityId": row.get("entity_id") or row.get("entityId"),
-            "rating": row.get("rating") or 0,
-            "name": row.get("name"),
-            "image": row.get("image"),
-            "artist": row.get("artist"),
-            "timestamp": row.get("created_at") or row.get("timestamp"),
-        }
-
-    def normalize_favorite(row):
-        return {
-            "entityType": row.get("entity_type") or row.get("entityType"),
-            "entityId": row.get("entity_id") or row.get("entityId"),
-            "name": row.get("name"),
-            "image": row.get("image"),
-            "artist": row.get("artist"),
-            "timestamp": row.get("created_at") or row.get("timestamp"),
-        }
-
     try:
-        rating_rows = repositories.ratings.client.select(
-            "ratings",
-            user_id=user_id,
-            limit=1000,
-            order="created_at.desc",
-        )
-        favorite_rows = repositories.favorites.client.select(
-            "favorites",
-            user_id=user_id,
-            limit=1000,
-            order="created_at.desc",
-        )
-
-        monthly_ratings = [normalize_rating(row) for row in rating_rows if is_target_month(row.get("created_at") or row.get("timestamp"))]
-        all_favorites = [normalize_favorite(row) for row in favorite_rows]
-        monthly_favorites = [fav for fav in all_favorites if is_target_month(fav.get("timestamp"))]
-
-        rating_values = [float(item["rating"] or 0) for item in monthly_ratings]
-        type_counts = Counter(item["entityType"] for item in monthly_ratings if item.get("entityType"))
-        favorite_type_counts = Counter(item["entityType"] for item in all_favorites if item.get("entityType"))
-
-        artist_counter = Counter()
-        for item in monthly_ratings + all_favorites:
-            if item.get("entityType") == "artist" and item.get("name"):
-                artist_counter[item["name"]] += 1
-            if item.get("artist"):
-                for artist in [part.strip() for part in item["artist"].split(",") if part.strip()]:
-                    artist_counter[artist] += 1
-
-        top_rated = sorted(
-            monthly_ratings,
-            key=lambda item: (item.get("rating") or 0, str(item.get("timestamp") or "")),
-            reverse=True,
-        )[:5]
-
-        # Compare with previous month
-        prev_date = datetime(target_year, target_month, 1) - timedelta(days=1)
-        prev_year = prev_date.year
-        prev_month = prev_date.month
-
-        def is_prev_month(value):
-            ts = parse_timestamp(value)
-            if not ts:
-                return False
-            return ts.year == prev_year and ts.month == prev_month
-
-        prev_monthly_ratings = [normalize_rating(row) for row in rating_rows if is_prev_month(row.get("created_at") or row.get("timestamp"))]
-        prev_monthly_favorites = [fav for fav in all_favorites if is_prev_month(fav.get("timestamp"))]
-        prev_rating_values = [float(item["rating"] or 0) for item in prev_monthly_ratings]
-        prev_type_counts = Counter(item["entityType"] for item in prev_monthly_ratings if item.get("entityType"))
-
-        def delta(current, previous):
-            return current - previous
-
-        comparison = {
-            "previousMonth": f"{prev_year:04d}-{prev_month:02d}",
-            "hasPrevious": len(prev_monthly_ratings) > 0 or len(prev_monthly_favorites) > 0,
-            "ratingsDelta": delta(len(monthly_ratings), len(prev_monthly_ratings)),
-            "averageRatingDelta": round(
-                (sum(rating_values) / len(rating_values) if rating_values else 0)
-                - (sum(prev_rating_values) / len(prev_rating_values) if prev_rating_values else 0),
-                2,
-            ),
-            "newFavoritesDelta": delta(len(monthly_favorites), len(prev_monthly_favorites)),
-            "dominantTypeChanged": (
-                type_counts.most_common(1)[0][0] if type_counts else None
-            ) != (
-                prev_type_counts.most_common(1)[0][0] if prev_type_counts else None
-            ),
-        }
-
-        wrapped = {
-            "month": f"{target_year:04d}-{target_month:02d}",
-            "summary": {
-                "ratingsCount": len(monthly_ratings),
-                "averageRating": round(sum(rating_values) / len(rating_values), 2) if rating_values else 0,
-                "favoritesCount": len(all_favorites),
-                "newFavoritesCount": len(monthly_favorites),
-                "topEntityType": type_counts.most_common(1)[0][0] if type_counts else None,
-            },
-            "comparison": comparison,
-            "ratingsByType": dict(type_counts),
-            "favoritesByType": dict(favorite_type_counts),
-            "topArtists": [{"name": name, "count": count} for name, count in artist_counter.most_common(5)],
-            "topRated": top_rated,
-            "recentFavorites": monthly_favorites[:5],
-        }
-
-        current_app.extensions["cache"].set(cache_key, wrapped, ttl=300)
+        wrapped = build_monthly_wrapped(repositories, user_id, start)
+        cache.set(cache_key, wrapped, ttl=300)
         return jsonify(wrapped), 200
     except Exception:
         logger.exception("Error al obtener monthly wrapped")

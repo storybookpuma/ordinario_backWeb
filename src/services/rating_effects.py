@@ -5,6 +5,7 @@ import logging
 from redis.exceptions import RedisError
 from requests import RequestException
 
+from .monthly_wrapped import wrapped_cache_prefix
 from ..utils.cache import entity_state_cache_key, invalidate_user_home_caches, invalidate_user_profile_caches
 from ..utils.jobs import create_queue, enqueue_job
 
@@ -24,6 +25,7 @@ def _invalidate_rating_cache(cache, entity_type, entity_id, user_id):
 
 def _invalidate_profile_caches(cache, user_id):
     if cache:
+        cache.delete_prefix(wrapped_cache_prefix(user_id))
         cache.delete_prefix(f"taste_wall:{user_id}:")
         invalidate_user_home_caches(cache, user_id)
         invalidate_user_profile_caches(cache, user_id)

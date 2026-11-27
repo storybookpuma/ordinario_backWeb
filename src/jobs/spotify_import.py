@@ -1,7 +1,8 @@
 def run_spotify_import_job(user_id, filename, storage_path, mode="replace"):
     from src.app import app
     from src.services.spotify_import import import_spotify_history
-    from src.blueprints.spotify_data import _invalidate_premium_caches, safe_recompute_taste_profile
+    from src.services.taste_profile import safe_recompute_taste_profile
+    from src.utils.cache import invalidate_spotify_view_caches
     import logging
 
     logger = logging.getLogger(__name__)
@@ -19,13 +20,13 @@ def run_spotify_import_job(user_id, filename, storage_path, mode="replace"):
                 storage.delete_storage(bucket, storage_path)
             except Exception:
                 logger.exception("Could not delete temporary Spotify import file")
+        email = None
         try:
-            if cache:
-                cache.delete_prefix(f"taste_wall:{user_id}:")
-            _invalidate_premium_caches(user_id)
             user = repos.users.find_basic_by_id(user_id)
             if user:
+                email = user.get("email")
                 safe_recompute_taste_profile(repos, user, logger)
         except Exception:
-            logger.exception("Could not refresh caches after Spotify import")
+            logger.exception("Could not refresh taste profile after Spotify import")
+        invalidate_spotify_view_caches(cache, user_id, email=email, operation="Spotify import job")
         return result

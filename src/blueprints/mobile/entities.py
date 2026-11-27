@@ -111,17 +111,18 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
         singles = preview["singles"]
         album_count = preview["albumCount"]
         single_count = preview["singleCount"]
-        if not albums and artist_name and not artist_name.startswith("Unknown"):
+        used_catalog_fallback = not albums and bool(artist_name) and not artist_name.startswith("Unknown")
+        if used_catalog_fallback:
             album_rows = repos.music_entities.client.select(
                 repos.music_entities.table,
                 entity_type="album",
                 artist_ilike=f"%{artist_name}%",
                 order="updated_at.desc",
-                limit=get_int_arg("albumLimit", 24, minimum=0, maximum=50),
+                limit=50,
             )
             albums = [card for card in (entity_card(album) for album in album_rows) if is_displayable_card(card)]
             album_count = len(albums)
-        return {"artist": detail, "albums": albums, "singles": singles, "albumCount": album_count, "singleCount": single_count, "releaseSource": preview.get("source")}
+        return {"artist": detail, "albums": albums, "singles": singles, "albumCount": album_count, "singleCount": single_count, "releaseSource": preview.get("source"), "_albumLimitApplies": used_catalog_fallback}
     return {entity_type: detail}
 
 
@@ -140,16 +141,20 @@ def mobile_entity(entity_type, entity_id):
     public_cache_key = mobile_entity_public_cache_key(entity_type, entity_id)
 
     try:
-        identity = get_jwt_identity()
-        access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
         public_payload = cache.get(public_cache_key) if cache else None
         public_cache_hit = public_payload is not None
         if public_payload is None:
+            identity = get_jwt_identity()
+            access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
             public_payload = _build_entity_public_payload(repos, entity_type, entity_id, access_token=access_token)
             if cache:
                 cache.set(public_cache_key, public_payload, ttl=600)
 
         payload = deepcopy(public_payload)
+        if payload.pop("_albumLimitApplies", False):
+            limit = get_int_arg("albumLimit", 24, minimum=0, maximum=50)
+            payload["albums"] = payload["albums"][:limit]
+            payload["albumCount"] = len(payload["albums"])
         detail = payload.get(entity_type)
         if detail:
             detail.update(_entity_state(repos, user, entity_type, entity_id))

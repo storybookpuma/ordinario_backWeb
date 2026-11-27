@@ -1,8 +1,14 @@
+import logging
+
 import spotipy
+from requests import RequestException
 
 from ..serializers import serialize_public_profile
 from ..spotify_integration import get_valid_spotify_token
 from .music_catalog import get_spotify_app_token
+
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_search_query(query):
@@ -51,15 +57,25 @@ def rank_search_results(results, query):
     return sorted(results, key=score, reverse=True)
 
 
-def spotify_search_results(search_type, query, limit, access_token):
-    if not access_token:
+def spotify_search_results(search_type, query, limit, access_token, *, offset=0):
+    if not access_token or offset > 1000:
         return []
     spotify_type = {"song": "track", "album": "album", "artist": "artist"}[search_type]
     sp = spotipy.Spotify(auth=access_token, requests_timeout=8)
-    results = sp.search(q=query, type=spotify_type, limit=limit)
-    items = results.get(f"{spotify_type}s", {}).get("items", [])
+    items = []
+    while len(items) < limit and offset <= 1000:
+        page_size = min(10, limit - len(items))
+        results = sp.search(q=query, type=spotify_type, limit=page_size, offset=offset)
+        page = results.get(f"{spotify_type}s") or {}
+        page_items = page.get("items") or []
+        items.extend(page_items)
+        if not page_items or not page.get("next"):
+            break
+        offset += len(page_items)
     cards = []
     for item in items:
+        if not item:
+            continue
         if search_type == "song":
             album = item.get("album") or {}
             artists = item.get("artists") or []
@@ -111,6 +127,7 @@ def spotify_search_results(search_type, query, limit, access_token):
 
 
 def upsert_search_cards(music_entities, search_type, cards):
+    payloads = {}
     for card in cards:
         metadata = {
             "release_date": card.get("release_date"),
@@ -120,16 +137,19 @@ def upsert_search_cards(music_entities, search_type, cards):
             "followers": card.get("followers", 0),
             "preview_url": card.get("preview_url"),
         }
-        music_entities.upsert(
-            search_type,
-            card.get("id"),
-            card.get("name"),
-            image=card.get("image") or card.get("cover_image"),
-            artist=card.get("artist"),
-            album=card.get("album"),
-            spotify_url=card.get("url"),
-            metadata={k: v for k, v in metadata.items() if v not in (None, [], "")},
-        )
+        entity_id = card["id"]
+        payloads.setdefault(entity_id, {
+            "entity_type": search_type,
+            "spotify_id": entity_id,
+            "name": card.get("name"),
+            "image": card.get("image") or card.get("cover_image"),
+            "artist": card.get("artist"),
+            "album": card.get("album"),
+            "spotify_url": card.get("url"),
+            "metadata": {k: v for k, v in metadata.items() if v not in (None, [], "")},
+        })
+    if payloads:
+        music_entities.insert_search_cards(list(payloads.values()))
 
 
 def search_profiles(users, cache, query, limit, offset, current_user):
@@ -156,8 +176,8 @@ def search_profiles(users, cache, query, limit, offset, current_user):
 
 def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, identity):
     search_key = f"{search_type}:{query}:{limit}:{offset}"
-    catalog_key = f"search:v3:catalog:{search_key}"
-    account_key = f"search:v3:account:{user_id}:{search_key}"
+    catalog_key = f"search:v4:catalog:{search_key}"
+    account_key = f"search:v4:account:{user_id}:{search_key}"
     for key in (catalog_key, account_key):
         cached = cache.get(key)
         if cached is not None:
@@ -170,18 +190,34 @@ def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, 
     results = db_results[:limit]
 
     catalog_complete = len(results) == limit
+    cacheable = True
     if not catalog_complete:
-        access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
-        spotify_results = spotify_search_results(search_type, query, limit, access_token)
-        seen = {item.get("id") for item in results}
-        merged = results + [item for item in spotify_results if item.get("id") not in seen]
-        results = merged[:limit]
+        try:
+            access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
+            spotify_results = spotify_search_results(search_type, query, limit, access_token, offset=offset)
+            cacheable = bool(access_token)
+        except (spotipy.exceptions.SpotifyException, RequestException):
+            logger.warning("Spotify search unavailable; serving local results", exc_info=True)
+            spotify_results = []
+            cacheable = False
+
+        seen = {item["id"] for item in results}
+        for item in spotify_results:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                results.append(item)
+                if len(results) == limit:
+                    break
         if spotify_results:
-            upsert_search_cards(repos.music_entities, search_type, spotify_results)
+            try:
+                upsert_search_cards(repos.music_entities, search_type, spotify_results)
+            except RequestException:
+                logger.warning("Could not hydrate local search catalog", exc_info=True)
             source = "hybrid" if db_results else "spotify_live"
 
     legacy_key = {"song": "tracks", "album": "albums", "artist": "artists"}[search_type]
     results = rank_search_results(results, query)
     payload = {"type": search_type, "results": results, legacy_key: results, "source": source}
-    cache.set(catalog_key if catalog_complete else account_key, payload, ttl=300)
+    if cacheable:
+        cache.set(catalog_key if catalog_complete else account_key, payload, ttl=300)
     return payload

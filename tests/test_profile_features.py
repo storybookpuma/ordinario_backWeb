@@ -1,3 +1,4 @@
+from datetime import datetime
 import importlib
 import os
 from types import SimpleNamespace
@@ -23,6 +24,16 @@ class FakeSupabaseClient:
             rows = [row for row in rows if row.get("user_id") == user_id]
         limit = filters.get("limit")
         return rows[:limit] if limit else rows
+
+
+    def iter_created_range(self, table, user_id, start, end, *, columns):
+        rows = self.select(table, user_id=user_id)
+        for row in sorted(rows, key=lambda row: (row["created_at"], row["entity_id"]), reverse=True):
+            if start <= datetime.fromisoformat(row["created_at"]) < end:
+                yield row
+
+    def count_exact(self, table, *, columns, user_id, entity_type):
+        return sum(row["entity_type"] == entity_type for row in self.select(table, user_id=user_id))
 
 
 class FakeRatingsRepository:
