@@ -56,6 +56,7 @@ ALLOWED_RPCS = {
     "entity_comment_count",
     "finish_spotify_history_import",
     "profile_social_counts",
+    "reconcile_revenuecat_entitlement",
     "rating_summary",
     "top_rated_entities",
 }

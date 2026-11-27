@@ -47,6 +47,14 @@
 - Spotify link/unlink, sync and import invalidate per-user view caches after writing. Verify both API and worker point to the same Redis instance in staging. Unlink does not delete imported history.
 - Use a provider fixture to check that search still returns local matches when Spotify is unavailable. Local and provider offsets are supported, but a result mixing the two sources is not a frozen snapshot across pages.
 
+## SongBox Plus / RevenueCat
+
+Apply `202611270003_reconcile_revenuecat_entitlements.sql` before releasing this backend. The RPC is service-role only. Set `REVENUECAT_WEBHOOK_AUTH_KEY`, a RevenueCat v1 secret API key in `REVENUECAT_API_KEY`, and the exact entitlement identifier in `REVENUECAT_PLUS_ENTITLEMENT_ID` (default `plus`). Confirm the webhook URL is `/billing/webhook/revenuecat` and that the app identifies customers with their SongBox UUID. Never use real customer IDs in local fixtures.
+
+Webhook deliveries and authenticated sync both reconcile a current Customer Info snapshot. A delivery ID is applied once per account, and an earlier snapshot cannot replace a later one, even across concurrent web and sync workers. Transfers reconcile each known SongBox account separately. Active manual grants remain in place. Network/DB/malformed snapshot failures return 503 without acknowledging a failed write. An authenticated dashboard TEST event only verifies delivery; it does not exercise access changes.
+
+In a sandbox or test RevenueCat project, verify renewal, delayed expiry, duplicate delivery, outage/retry and account transfer; then verify the resulting state through `/billing/status`. In production, sandbox webhooks are ignored. If customer info cannot distinguish a live entitlement from sandbox data, the backend leaves the current state unchanged and returns a retryable error. Keep test and live users/config separated. This change does not create charges, products, or hosted configuration.
+
 ## Daily maintenance (Render Cron or equivalent)
 
 From the backend directory with the same environment as the worker:

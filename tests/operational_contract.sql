@@ -77,4 +77,36 @@ begin
     raise exception 'Activity RPC grants are not backend-only';
   end if;
 end $$;
+
+-- Synthetic subscription reconciliation against the actual database routine.
+do $$
+declare
+  u uuid;
+  result jsonb;
+  receipt jsonb := '{"id":"sql-fixture-plus-renew","type":"RENEWAL","occurred_at":"2026-11-27T22:00:00Z"}';
+  auth_signature text := 'public.reconcile_revenuecat_entitlement(uuid,bigint,boolean,timestamptz,text,timestamptz,jsonb)';
+begin
+  insert into public.app_users(username,email,password_hash)
+    values('billing-state-fixture','billing-state-fixture@example.invalid','synthetic') returning id into u;
+  result := public.reconcile_revenuecat_entitlement(u,200,true,now()+interval '1 day','app_store',now(),receipt);
+  if result->>'outcome' <> 'applied' or result->>'plan' <> 'plus' then
+    raise exception 'Renewal did not apply';
+  end if;
+  result := public.reconcile_revenuecat_entitlement(u,300,false,null,'revenuecat',null,receipt);
+  if result->>'outcome' <> 'duplicate' or result->>'plan' <> 'plus' then
+    raise exception 'Duplicate delivery changed the account';
+  end if;
+  result := public.reconcile_revenuecat_entitlement(u,100,false,null,'revenuecat',null,null);
+  if result->>'outcome' <> 'stale_snapshot' or result->>'plan' <> 'plus' then
+    raise exception 'Older snapshot revoked Plus';
+  end if;
+  if (select count(*) from public.subscription_events where user_id=u and reconciled_at is not null) <> 1 then
+    raise exception 'Incorrect reconciliation receipts';
+  end if;
+  if has_function_privilege('anon',auth_signature,'EXECUTE')
+     or has_function_privilege('authenticated',auth_signature,'EXECUTE')
+     or not has_function_privilege('service_role',auth_signature,'EXECUTE') then
+    raise exception 'Billing RPC grants are not backend-only';
+  end if;
+end $$;
 rollback;
