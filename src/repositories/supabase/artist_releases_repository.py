@@ -64,12 +64,6 @@ class SupabaseArtistReleasesRepository:
         groups = "album" if release_type == "albums" else "single,appears_on,compilation"
         return self.client.count(self.table, artist_id=str(artist_id), release_group_in=groups)
 
-    def counts_for_artist(self, artist_id):
-        return {
-            "albums": self.count_for_artist(artist_id, "albums"),
-            "singles": self.count_for_artist(artist_id, "singles"),
-        }
-
     def refresh_state(self, artist_id):
         return self.client.select_one(self.refresh_table, artist_id=str(artist_id))
 

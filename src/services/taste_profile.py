@@ -13,10 +13,6 @@ def _parse_dt(value):
         return None
 
 
-def _hours(value):
-    return round(float(value or 0), 1)
-
-
 def _item_key(entity_type, entity_id):
     return f"{entity_type}:{entity_id}"
 

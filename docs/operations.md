@@ -18,8 +18,8 @@
 2. Compare all repository migrations with the target catalog. Apply pending ones in order.
 3. Stop/drain old Spotify import workers: their argument format and staging contract changed.
 4. Deploy API and worker from the same backend commit.
-5. Release frontend with authenticated `/auth/spotify/start` and verifier exchange.
-   Old `/auth/spotify?state=email` was removed for security; older builds must upgrade to reconnect.
+5. Release the frontend using authenticated `POST /auth/spotify/link/start` and `POST /auth/spotify/link/status`.
+   Keep the prior authenticated `/auth/spotify/start` and `/auth/spotify/exchange` endpoints while existing clients may call them. The old email-state flow is unsupported.
 6. Verify `/readyz`, one test login + Spotify reconnect, import and ownership checks.
 
 ## Required infrastructure
@@ -35,6 +35,12 @@
 - `spotify-imports` is private. No client-side bucket policies or service keys in frontend.
 - RQ jobs: queued TTL one hour, import timeout 30 minutes; no automatic import retry after an ambiguous commit.
   Failed uploads can be submitted again; completed batch publication is idempotent.
+
+## Read-model checks
+
+- Wrapped uses half-open UTC month ranges. Rating metrics and top artists are month-scoped; the existing `favoritesCount` and `favoritesByType` remain lifetime totals.
+- Spotify link/unlink, sync and import invalidate per-user view caches after writing. Verify both API and worker point to the same Redis instance in staging. Unlink does not delete imported history.
+- Use a provider fixture to check that search still returns local matches when Spotify is unavailable. Local and provider offsets are supported, but a result mixing the two sources is not a frozen snapshot across pages.
 
 ## Daily maintenance (Render Cron or equivalent)
 
