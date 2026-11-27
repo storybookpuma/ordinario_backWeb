@@ -3,8 +3,11 @@ import os
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
-from uuid import uuid4
+from unittest.mock import MagicMock, patch
+from uuid import UUID, uuid4
+
+from src.repositories.supabase.comments_repository import SupabaseCommentsRepository
+from src.utils.timestamp_cursor import parse_timestamp_cursor
 
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
@@ -64,12 +67,12 @@ class FakeCommentsRepository:
     def find_by_id(self, comment_id):
         return self.comments.get(str(comment_id))
 
-    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False):
+    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False, include_parent=False):
         c = self.comments.get(str(comment_id))
         if c and root_only and c.get("parent_id"):
             return None
         if c and c["entity_type"] == entity_type and c["entity_id"] == str(entity_id):
-            return c
+            return dict(c)
         return None
 
     def delete_by_id(self, comment_id):
@@ -84,7 +87,7 @@ class FakeCommentsRepository:
             and str(c["user_id"]) not in excluded
             and "parent_id" not in c
         ]
-        return sorted(rows, key=lambda c: c["timestamp"], reverse=True)[skip:skip + limit]
+        return self._page(rows, reverse=True)[skip:skip + limit]
 
     def list_for_entity_cursor(self, entity_type, entity_id, cursor=None, limit=10, excluded_user_ids=None):
         excluded = set(str(u) for u in (excluded_user_ids or []))
@@ -95,7 +98,7 @@ class FakeCommentsRepository:
             and str(c["user_id"]) not in excluded
             and "parent_id" not in c
         ]
-        return sorted(rows, key=lambda c: c["timestamp"], reverse=True)[:limit]
+        return self._page(rows, cursor=cursor, reverse=True)[:limit]
 
     def list_replies(self, parent_id, cursor=None, limit=10, excluded_user_ids=None):
         excluded = set(str(u) for u in (excluded_user_ids or []))
@@ -104,7 +107,21 @@ class FakeCommentsRepository:
             if c.get("parent_id") == str(parent_id)
             and str(c["user_id"]) not in excluded
         ]
-        return sorted(rows, key=lambda c: c["timestamp"])[:limit]
+        return self._page(rows, cursor=cursor, reverse=False)[:limit]
+
+    @staticmethod
+    def _page(rows, cursor=None, *, reverse):
+        def key(row):
+            timestamp = row["timestamp"]
+            return (datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else timestamp), row["_id"]
+        if cursor:
+            stamp, row_id = parse_timestamp_cursor(cursor)
+            bound = (datetime.fromisoformat(stamp), row_id) if row_id else (datetime.fromisoformat(stamp),)
+            rows = [
+                row for row in rows
+                if (key(row)[:len(bound)] < bound if reverse else key(row)[:len(bound)] > bound)
+            ]
+        return sorted((dict(row) for row in rows), key=key, reverse=reverse)
 
     def count_for_entity(self, entity_type, entity_id, excluded_user_ids=None):
         excluded = set(str(u) for u in (excluded_user_ids or []))
@@ -161,7 +178,7 @@ class FakeNotificationsRepository:
         self.notifications = []
 
     def create(self, recipient_id, actor_id, ntype, **kwargs):
-        self.notifications.append({"recipient_id": str(recipient_id), "actor_id": str(actor_id), "type": ntype})
+        self.notifications.append({"recipient_id": str(recipient_id), "actor_id": str(actor_id), "type": ntype, "metadata": kwargs.get("metadata")})
         return {"id": "notif-1"}
 
 
@@ -259,6 +276,88 @@ class CommentsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(len(self.notifications.notifications), 1)
         self.assertEqual(self.notifications.notifications[0]["type"], "reply")
+        self.assertEqual(self.notifications.notifications[0]["metadata"]["rootCommentId"], parent_id)
+        self.assertEqual(self.notifications.notifications[0]["metadata"]["parentCommentId"], parent_id)
+
+    def test_reply_like_notification_preserves_reply_id_and_resolves_known_root(self):
+        root_url = "/song/song-test/comments"
+        alice = self.auth_headers(self.alice_token)
+        bob = self.auth_headers(self.bob_token)
+        root = self.client.post(root_url, headers=alice, json={"comment_text": "root"}).json["comment"]["_id"]
+        reply = self.client.post(root_url, headers=alice, json={
+            "comment_text": "reply", "parent_id": root,
+        }).json["comment"]["_id"]
+        result = self.client.put(f"{root_url}/{reply}/like", headers=bob, json={"liked": True})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.notifications.notifications[-1]["metadata"], {
+            "commentId": reply, "rootCommentId": root,
+        })
+
+    def test_repository_counts_blocked_root_page_without_loading_a_capped_list(self):
+        client = MagicMock()
+        client.count_exact.return_value = 1001
+        repo = SupabaseCommentsRepository(client)
+        blocked = str(UUID(int=123))
+        self.assertEqual(repo.count_for_entity("song", "track", {blocked}), 1001)
+        client.count_exact.assert_called_once_with(
+            "comments", entity_type="song", entity_id="track", parent_id="is.null",
+            raw_filters={"user_id": f"not.in.({blocked})"},
+        )
+        client.select.assert_not_called()
+        client.rpc.assert_not_called()
+
+    def test_roots_and_replies_make_progress_at_identical_timestamps(self):
+        stamp = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        older = datetime(2026, 10, 31, tzinfo=timezone.utc)
+        newer = datetime(2026, 11, 2, tzinfo=timezone.utc)
+        def create(index, timestamp, *, user="user-1", parent=None):
+            self.comments.create({
+                "_id": str(UUID(int=index)), "id": str(UUID(int=index)), "entity_type": "song",
+                "entity_id": "keyset-example", "user_id": user, "comment_text": str(index),
+                "timestamp": timestamp, **({"parent_id": parent} if parent else {}),
+            })
+
+        for i in range(1, 5):
+            create(i, stamp)
+        create(5, older)
+        create(6, newer, user="user-2")
+        parent = str(UUID(int=4))
+        for i in range(11, 15):
+            create(i, stamp, parent=parent)
+        create(15, newer, parent=parent)
+        create(16, older, user="user-2", parent=parent)
+        headers = self.auth_headers(self.alice_token)
+        root_path = "/song/keyset-example/comments"
+
+        # Prime first page before blocking Bob; the blocked-set cache key changes.
+        response = self.client.get(root_path, query_string={"limit": 2}, headers=headers)
+        self.assertEqual(response.json["comments"][0]["comment_text"], "6")
+        with patch.object(self.users, "blocked_user_ids", return_value={"user-2"}):
+            for path, key, expected, continued in (
+                (root_path, "comments", ["4", "3", "2", "1", "5"], ["5"]),
+                (f"{root_path}/{parent}/replies", "replies", ["11", "12", "13", "14", "15"], ["15"]),
+            ):
+                cursor = None
+                collected = []
+                for page_index in range(3):
+                    params = {"limit": 2, **({"cursor": cursor} if cursor else {})}
+                    response = self.client.get(path, query_string=params, headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    collected += [row["comment_text"] for row in response.json[key]]
+                    self.assertEqual(len(response.json[key]), 2 if page_index < 2 else 1)
+                    self.assertEqual(response.json["hasMore"], page_index < 2)
+                    cursor = response.json["nextCursor"]
+                    if cursor:
+                        self.assertTrue(cursor.startswith("v2:"))
+                    if key == "comments":
+                        self.assertEqual(cursor, response.json["pagination"]["nextCursor"])
+                self.assertEqual(collected, expected)
+                for legacy in (stamp.isoformat(), "Sun, 01 Nov 2026 00:00:00 GMT"):
+                    response = self.client.get(path, query_string={"limit": 2, "cursor": legacy}, headers=headers)
+                    self.assertEqual([row["comment_text"] for row in response.json[key]], continued)
+                response = self.client.get(path, query_string={"cursor": "v2:not-a-timestamp|bad"}, headers=headers)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json["code"], "invalid_cursor")
 
     def test_list_comments(self):
         self.client.post(
@@ -375,6 +474,7 @@ class CommentsTests(unittest.TestCase):
             self.assertEqual(response.get_json()["comment"]["likes"], int(liked))
 
         self.assertEqual([row["type"] for row in self.notifications.notifications], ["comment_like"])
+        self.assertEqual(self.notifications.notifications[0]["metadata"]["rootCommentId"], comment_id)
         self.assertIsNone(self.cache.get(comments_key))
         self.assertEqual(self.cache.get(public_key), "cached")
         self.assertEqual(self.cache.get(other_key), "cached")

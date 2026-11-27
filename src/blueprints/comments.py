@@ -4,7 +4,9 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from marshmallow import ValidationError
 from requests import RequestException
 import logging
+import hashlib
 
+from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
 from ..utils.api import (
     get_json_body,
     get_string_field,
@@ -12,6 +14,7 @@ from ..utils.api import (
     validate_entity_type,
     rate_limit,
     internal_error,
+    json_error,
 )
 from ..serializers import serialize_public_comment
 from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, mobile_entity_public_cache_key
@@ -55,6 +58,10 @@ def _invalidate_comment_side_effect_caches(user_id):
     cache.delete_prefix(f"taste_wall:{user_id}:")
 
 
+def _blocked_cache_key(blocked_user_ids):
+    return hashlib.sha256(",".join(sorted(map(str, blocked_user_ids))).encode()).hexdigest() if blocked_user_ids else "none"
+
+
 def _comments_cache_prefix(entity_type, entity_id):
     return f"comments:{entity_type}:{entity_id}:"
 
@@ -71,6 +78,21 @@ def _invalidate_comment_count_cache(entity_type, entity_id):
         cache.delete(mobile_entity_public_cache_key(entity_type, entity_id))
 
 
+def _root_notification_id(repos, comment, entity_type, entity_id):
+    """Resolve only a provable root; old nested replies are not always direct."""
+    if not comment:
+        return None
+    parent_id = comment.get("parent_id")
+    if not parent_id:
+        return str(comment["_id"])
+    try:
+        parent = repos.comments.find_for_entity(parent_id, entity_type, entity_id, root_only=True)
+    except RequestException:
+        logger.warning("Could not resolve comment root for notification", exc_info=True)
+        return None
+    return str(parent["_id"]) if parent else None
+
+
 def _notify_comment_interaction(repos, owner_id, actor_id, interaction, *, entity_type, entity_id, metadata):
     try:
         repos.notifications.create(
@@ -78,14 +100,6 @@ def _notify_comment_interaction(repos, owner_id, actor_id, interaction, *, entit
         )
     except RequestException:
         logger.warning("Comment saved; notification could not be delivered", exc_info=True)
-
-
-def _blocked_user_ids(repos, user_id):
-    try:
-        return repos.users.blocked_user_ids(user_id)
-    except Exception:
-        logger.exception("Could not load blocked users")
-        return set()
 
 
 @bp.route("/comments", methods=["POST"])
@@ -134,17 +148,21 @@ def add_comment(entity_type, entity_id):
             comment["parent_id"] = parent_id
 
         rating = repos.ratings.find_user_rating(entity_type, entity_id, user["_id"])
-        parent_comment = repos.comments.find_for_entity(parent_id, entity_type, entity_obj_id) if parent_id else None
+        parent_comment = repos.comments.find_for_entity(parent_id, entity_type, entity_obj_id, include_parent=True) if parent_id else None
         inserted = repos.comments.create(comment)
         inserted = serialize_public_comment(inserted, entity_type)
         inserted["author_rating"] = rating["rating"] if rating else 0
         inserted["reply_count"] = 0
         if parent_comment:
+            metadata = {"commentId": inserted.get("_id"), "parentCommentId": parent_id}
+            root_id = _root_notification_id(repos, parent_comment, entity_type, entity_obj_id)
+            if root_id:
+                metadata["rootCommentId"] = root_id
             _notify_comment_interaction(
                 repos, parent_comment.get("user_id"), user_id, "reply",
-                entity_type=entity_type, entity_id=entity_id,
-                metadata={"commentId": inserted.get("_id"), "parentCommentId": parent_id},
+                entity_type=entity_type, entity_id=entity_id, metadata=metadata,
             )
+
         invalidate_after_write(
             "comment creation",
             lambda: _invalidate_comments_cache(entity_type, entity_obj_id),
@@ -214,7 +232,7 @@ def get_comments(entity_type, entity_id):
         current_user = _find_basic_user(repos, current_user_email)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado."}), 404
-        blocked_user_ids = _blocked_user_ids(repos, current_user["_id"])
+        blocked_user_ids = repos.users.blocked_user_ids(current_user["_id"])
 
         entity_obj_id = _resolve_entity_read(entity_type, entity_id)
         if entity_obj_id is None:
@@ -224,9 +242,14 @@ def get_comments(entity_type, entity_id):
         page = get_int_arg("page", 1, minimum=1)
         limit = get_int_arg("limit", 10, minimum=1, maximum=100)
         cursor = request.args.get("cursor")
+        try:
+            parse_timestamp_cursor(cursor)
+        except (ValueError, OverflowError):
+            return json_error("Cursor inválido.", 400, code="invalid_cursor")
+        block_key = _blocked_cache_key(blocked_user_ids)
         skip = (page - 1) * limit
         cache = current_app.extensions.get("cache")
-        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}user:{current_user['_id']}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}"
+        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}v2:user:{current_user['_id']}:blocked:{block_key}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}"
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
             log_perf("comments_list", duration_ms=elapsed_ms(started), cache_hit=True, entity_type=entity_type)
@@ -238,6 +261,7 @@ def get_comments(entity_type, entity_id):
             comments_cursor = repos.comments.list_for_entity(entity_type, entity_obj_id, skip, limit + 1, excluded_user_ids=blocked_user_ids)
         has_more = len(comments_cursor) > limit
         comments_cursor = comments_cursor[:limit]
+        next_cursor = encode_timestamp_cursor(comments_cursor[-1]["timestamp"], comments_cursor[-1]["_id"]) if has_more else None
         comments = []
         for comment in comments_cursor:
             try:
@@ -257,7 +281,6 @@ def get_comments(entity_type, entity_id):
 
         total_comments = repos.comments.count_for_entity(entity_type, entity_obj_id, excluded_user_ids=blocked_user_ids)
         total_pages = (total_comments + limit - 1) // limit
-        next_cursor = comments[-1]["timestamp"] if has_more and comments else None
 
         current_app.logger.debug("Comments fetched")
         payload = {
@@ -267,10 +290,10 @@ def get_comments(entity_type, entity_id):
                 "total_pages": total_pages,
                 "page": page,
                 "current_page": page,
-                "nextCursor": next_cursor.isoformat() if hasattr(next_cursor, "isoformat") else next_cursor,
+                "nextCursor": next_cursor,
                 "hasMore": has_more,
             },
-            "nextCursor": next_cursor.isoformat() if hasattr(next_cursor, "isoformat") else next_cursor,
+            "nextCursor": next_cursor,
             "hasMore": has_more,
         }
         if cache:
@@ -325,7 +348,7 @@ def get_replies(entity_type, entity_id, comment_id):
         current_user = _find_basic_user(repos, current_user_email)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado."}), 404
-        blocked_user_ids = _blocked_user_ids(repos, current_user["_id"])
+        blocked_user_ids = repos.users.blocked_user_ids(current_user["_id"])
 
         entity_obj_id = _resolve_entity_read(entity_type, entity_id)
         if entity_obj_id is None:
@@ -334,7 +357,12 @@ def get_replies(entity_type, entity_id, comment_id):
         cache = current_app.extensions.get("cache")
         limit = get_int_arg("limit", 5, minimum=1, maximum=25)
         cursor = request.args.get("cursor")
-        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}replies:{comment_id}:cursor:{cursor or 'first'}:limit:{limit}:user:{current_user['_id']}"
+        try:
+            parse_timestamp_cursor(cursor)
+        except (ValueError, OverflowError):
+            return json_error("Cursor inválido.", 400, code="invalid_cursor")
+        block_key = _blocked_cache_key(blocked_user_ids)
+        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}v2:replies:{comment_id}:cursor:{cursor or 'first'}:limit:{limit}:user:{current_user['_id']}:blocked:{block_key}"
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
             return jsonify(cached), 200
@@ -342,6 +370,7 @@ def get_replies(entity_type, entity_id, comment_id):
         replies_cursor = repos.comments.list_replies(comment_id, cursor=cursor, limit=limit + 1, excluded_user_ids=blocked_user_ids)
         has_more = len(replies_cursor) > limit
         replies_cursor = replies_cursor[:limit]
+        next_cursor = encode_timestamp_cursor(replies_cursor[-1]["timestamp"], replies_cursor[-1]["_id"]) if has_more else None
         replies = []
         for reply in replies_cursor:
             try:
@@ -355,10 +384,9 @@ def get_replies(entity_type, entity_id, comment_id):
             reply["author_rating"] = author_ratings.get(uid, 0)
             reply["reply_count"] = 0
 
-        next_cursor = replies[-1]["timestamp"] if has_more and replies else None
         payload = {
             "replies": replies,
-            "nextCursor": next_cursor.isoformat() if hasattr(next_cursor, "isoformat") else next_cursor,
+            "nextCursor": next_cursor,
             "hasMore": has_more,
         }
         if cache:
@@ -424,7 +452,7 @@ def like_comment(entity_type, entity_id, comment_id):
         if entity_obj_id is None:
             return jsonify({"message": "ID de entidad inválido."}), 400
 
-        comment = repos.comments.find_for_entity(comment_id, entity_type, entity_obj_id)
+        comment = repos.comments.find_for_entity(comment_id, entity_type, entity_obj_id, include_parent=True)
         if not comment:
             return jsonify({"message": "Comentario no encontrado."}), 404
 
@@ -439,13 +467,13 @@ def like_comment(entity_type, entity_id, comment_id):
         if changed:
             invalidate_after_write("comment reaction", lambda: _invalidate_comments_cache(entity_type, entity_obj_id))
         if changed and liked:
+            metadata = {"commentId": comment_id}
+            root_id = _root_notification_id(repos, comment, entity_type, entity_obj_id)
+            if root_id:
+                metadata["rootCommentId"] = root_id
             _notify_comment_interaction(
-                repos, comment.get("user_id"),
-                user_id,
-                "comment_like",
-                entity_type=entity_type,
-                entity_id=entity_id,
-                metadata={"commentId": comment_id},
+                repos, comment.get("user_id"), user_id, "comment_like",
+                entity_type=entity_type, entity_id=entity_id, metadata=metadata,
             )
         comment = repos.comments.find_for_entity(comment_id, entity_type, entity_obj_id)
         if not comment:

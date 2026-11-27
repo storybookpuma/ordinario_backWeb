@@ -38,6 +38,8 @@
 
 ## Read-model checks
 
+- Activity requires the `202611270001_activity_feed_keyset.sql` migration before releasing the API. The older RPC stays in place for Home. Apply the new function and indexes first, confirm PostgREST sees the function, then test two consecutive pages with tied timestamps and a blocked account. On a populated database review index build impact before scheduling the deployment.
+- Consumers must treat `nextCursor` as opaque. Existing timestamp-only cursors can still resume at a strict time boundary; restart at the first page to recover any ties that an old cursor could not encode.
 - Wrapped uses half-open UTC month ranges. Rating metrics and top artists are month-scoped; the existing `favoritesCount` and `favoritesByType` remain lifetime totals.
 - Spotify link/unlink, sync and import invalidate per-user view caches after writing. Verify both API and worker point to the same Redis instance in staging. Unlink does not delete imported history.
 - Use a provider fixture to check that search still returns local matches when Spotify is unavailable. Local and provider offsets are supported, but a result mixing the two sources is not a frozen snapshot across pages.

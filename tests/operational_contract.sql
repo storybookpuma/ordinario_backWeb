@@ -35,4 +35,46 @@ begin
   end if;
   if has_table_privilege('anon','public.app_users','SELECT') then raise exception 'Users exposed'; end if;
 end $$;
+-- Tied timestamps within one table and across sources, with a blocked author
+-- ahead of the visible rows. Test the SQL ordering/limit rather than mock it.
+do $$
+declare
+  author uuid; excluded uuid;
+  tie timestamptz := '2026-01-01 10:00:00+00';
+  high uuid := '11000000-0000-0000-0000-000000000002';
+  low uuid := '11000000-0000-0000-0000-000000000001';
+  cross_id uuid := '11000000-0000-0000-0000-000000000003';
+  kinds smallint[]; ids uuid[];
+begin
+  insert into public.app_users(username,email,password_hash)
+    values('activity-visible', 'activity-visible@example.invalid', 'synthetic') returning id into author;
+  insert into public.app_users(username,email,password_hash)
+    values('activity-blocked', 'activity-blocked@example.invalid', 'synthetic') returning id into excluded;
+  insert into public.comments(id,entity_type,entity_id,user_id,comment_text,created_at) values
+    (high,'song','activity-test',author,'first',tie),
+    (low,'song','activity-test',author,'second',tie),
+    ('11000000-0000-0000-0000-000000000004','song','activity-test',excluded,'excluded',tie + interval '1 minute');
+  insert into public.ratings(id,user_id,entity_type,entity_id,rating,created_at) values
+    (high,author,'song','activity-test',9,tie);
+  insert into public.favorites(id,user_id,entity_type,entity_id,created_at) values
+    (cross_id,author,'song','activity-test',tie);
+  select array_agg(event_kind), array_agg(event_id) into kinds, ids
+    from public.activity_feed_page(array[author,excluded],array[excluded],2,null,null,null);
+  if kinds is distinct from array[3,3]::smallint[] or ids is distinct from array[high,low] then
+    raise exception 'First activity page did not filter blocks before LIMIT or order tied rows';
+  end if;
+  select array_agg(event_kind), array_agg(event_id) into kinds, ids
+    from public.activity_feed_page(array[author,excluded],array[excluded],2,tie,3::smallint,low);
+  if kinds is distinct from array[2,1]::smallint[] or ids is distinct from array[high,cross_id] then
+    raise exception 'Activity cursor skipped/duplicated events with the same timestamp across sources';
+  end if;
+  if exists (select from public.activity_feed_page(array[author],array[]::uuid[],2,tie,null,null)) then
+    raise exception 'Legacy timestamp cursor did not stay strict';
+  end if;
+  if has_function_privilege('anon','public.activity_feed_page(uuid[],uuid[],integer,timestamptz,smallint,uuid)','EXECUTE')
+     or has_function_privilege('authenticated','public.activity_feed_page(uuid[],uuid[],integer,timestamptz,smallint,uuid)','EXECUTE')
+     or not has_function_privilege('service_role','public.activity_feed_page(uuid[],uuid[],integer,timestamptz,smallint,uuid)','EXECUTE') then
+    raise exception 'Activity RPC grants are not backend-only';
+  end if;
+end $$;
 rollback;

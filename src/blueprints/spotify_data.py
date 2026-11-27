@@ -8,6 +8,7 @@ import uuid
 
 from ..spotify_integration import get_valid_spotify_token
 from ..services.entitlements import is_plus_user
+from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
 from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches
 from ..utils.jobs import create_queue, enqueue_job, fetch_job
@@ -594,8 +595,12 @@ def taste_wall():
 
     limit = get_int_arg("limit", default=50, minimum=10, maximum=200)
     cursor = request.args.get("cursor")
+    try:
+        parse_timestamp_cursor(cursor)
+    except (ValueError, OverflowError):
+        return json_error("Cursor inválido.", 400, code="invalid_cursor")
     cache = current_app.extensions.get("cache")
-    cache_key = f"taste_wall:{user['_id']}:{limit}:cursor:{cursor or 'first'}"
+    cache_key = f"taste_wall:{user['_id']}:v2:{limit}:cursor:{cursor or 'first'}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=True)
@@ -643,7 +648,7 @@ def taste_wall():
         "pinnedItems": pinned,
         "recentItems": recent,
         "sourceCounts": dict(Counter(signal.get("source") for signal in normalized if signal.get("source"))),
-        "nextCursor": str(signals[-1].get("occurred_at")) if has_more and signals else None,
+        "nextCursor": encode_timestamp_cursor(signals[-1]["occurred_at"], signals[-1]["id"]) if has_more else None,
         "hasMore": has_more,
     }
     if cache:

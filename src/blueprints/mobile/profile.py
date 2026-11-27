@@ -5,6 +5,7 @@ from flask import current_app, jsonify
 from flask_jwt_extended import jwt_required
 
 from ...services.entitlements import is_plus_user
+from ...utils.timestamp_cursor import encode_timestamp_cursor
 from ...utils.api import internal_error, rate_limit
 from ...utils.cache import MOBILE_CACHE_VERSION
 from ...utils.perf import elapsed_ms, log_perf, now_ms
@@ -98,7 +99,7 @@ def _build_taste_wall_payload(repos, user_id, limit=50, cursor=None):
 
     next_cursor = None
     if len(rows) > limit and page_rows:
-        next_cursor = str(page_rows[-1].get("occurred_at") or page_rows[-1].get("occurredAt") or "") or None
+        next_cursor = encode_timestamp_cursor(page_rows[-1]["occurred_at"], page_rows[-1]["id"])
 
     return {
         "currentEra": current_era,

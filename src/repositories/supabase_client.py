@@ -52,6 +52,7 @@ ALLOWED_TABLES = {
 ALLOWED_RPCS = {
     "expire_spotify_imports",
     "activity_feed",
+    "activity_feed_page",
     "entity_comment_count",
     "finish_spotify_history_import",
     "profile_social_counts",
@@ -100,12 +101,12 @@ class SupabaseRestClient:
         response.raise_for_status()
         return response.json()
 
-    def count_exact(self, table, *, columns="id", **filters):
+    def count_exact(self, table, *, columns="id", raw_filters=None, **filters):
         self._validate_table(table)
         response = self.session.head(
             f"{self.base_url}/{table}",
             headers={**self.headers, "Prefer": "count=exact"},
-            params={**self._eq_filters(filters), "select": columns, "limit": "1"},
+            params={**self._eq_filters(filters), **(raw_filters or {}), "select": columns, "limit": "1"},
             timeout=30,
         )
         response.raise_for_status()

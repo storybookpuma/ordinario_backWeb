@@ -1,3 +1,6 @@
+from ...utils.timestamp_cursor import timestamp_cursor_filters
+
+
 class SupabaseMusicSignalsRepository:
     table = "music_signals"
 
@@ -58,10 +61,10 @@ class SupabaseMusicSignalsRepository:
         return self.client.insert_one(self.table, payload)
 
     def recent_for_user_cursor(self, user_id, limit=25, cursor=None):
-        filters = {"user_id": str(user_id)}
-        if cursor:
-            filters["occurred_at_lt"] = cursor
-        return self.client.select(self.table, order="occurred_at.desc", limit=limit, **filters)
+        return self.client.select(
+            self.table, user_id=str(user_id), order="occurred_at.desc,id.desc",
+            limit=limit, raw_filters=timestamp_cursor_filters(cursor, "occurred_at"),
+        )
 
     def list_for_user(self, user_id, limit=10000, source=None, signal_type=None):
         filters = {"user_id": str(user_id)}

@@ -1,5 +1,7 @@
 from datetime import datetime
 
+from ...utils.timestamp_cursor import timestamp_cursor_filters
+
 
 class SupabaseCommentsRepository:
     comments_table = "comments"
@@ -32,14 +34,17 @@ class SupabaseCommentsRepository:
             return None
         return self._to_app_comments([row])[0]
 
-    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False):
+    def find_for_entity(self, comment_id, entity_type, entity_id, *, root_only=False, include_parent=False):
         filters = {"id": str(comment_id), "entity_type": entity_type, "entity_id": str(entity_id)}
         if root_only:
             filters["parent_id"] = "is.null"
         row = self.client.select_one(self.comments_table, **filters)
         if not row:
             return None
-        return self._to_app_comments([row])[0]
+        result = self._to_app_comments([row])[0]
+        if include_parent:
+            result["parent_id"] = row.get("parent_id")
+        return result
 
     def delete_by_id(self, comment_id):
         return self.client.delete(self.comments_table, id=str(comment_id))
@@ -58,7 +63,7 @@ class SupabaseCommentsRepository:
             entity_id=str(entity_id),
             limit=limit,
             offset=skip,
-            order="created_at.desc",
+            order="created_at.desc,id.desc",
             parent_id="is.null",
             raw_filters=raw_filters,
         )
@@ -70,52 +75,47 @@ class SupabaseCommentsRepository:
             "entity_id": str(entity_id),
             "parent_id": "is.null",
         }
-        raw_filters = self._exclude_users_filter(excluded_user_ids)
-        if cursor:
-            filters["created_at_lt"] = cursor
+        raw_filters = {
+            **(self._exclude_users_filter(excluded_user_ids) or {}),
+            **timestamp_cursor_filters(cursor, "created_at"),
+        }
         rows = self.client.select(
             self.comments_table,
             limit=limit,
-            order="created_at.desc",
+            order="created_at.desc,id.desc",
             raw_filters=raw_filters,
             **filters,
         )
         return self._to_app_comments(rows)
 
     def count_for_entity(self, entity_type, entity_id, excluded_user_ids=None):
-        if excluded_user_ids:
-            return len(self.client.select(
-                self.comments_table,
-                entity_type=entity_type,
-                entity_id=str(entity_id),
-                parent_id="is.null",
-                columns="id",
-                raw_filters=self._exclude_users_filter(excluded_user_ids),
-            ))
-        try:
-            return int(self.client.rpc("entity_comment_count", {
-                "p_entity_type": entity_type,
-                "p_entity_id": str(entity_id),
-            }) or 0)
-        except Exception:
-            return len(self.client.select(
-                self.comments_table,
-                entity_type=entity_type,
-                entity_id=str(entity_id),
-                parent_id="is.null",
-                columns="id",
-            ))
+        if not excluded_user_ids:
+            try:
+                return int(self.client.rpc("entity_comment_count", {
+                    "p_entity_type": entity_type,
+                    "p_entity_id": str(entity_id),
+                }) or 0)
+            except Exception:
+                pass
+        return self.client.count_exact(
+            self.comments_table,
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+            parent_id="is.null",
+            raw_filters=self._exclude_users_filter(excluded_user_ids),
+        )
 
     def list_replies(self, parent_id, cursor=None, limit=10, excluded_user_ids=None):
-        filters = {"parent_id": str(parent_id)}
-        if cursor:
-            filters["created_at_gt"] = cursor
+        filters = {
+            **(self._exclude_users_filter(excluded_user_ids) or {}),
+            **timestamp_cursor_filters(cursor, "created_at", ascending=True),
+        }
         rows = self.client.select(
             self.comments_table,
-            order="created_at.asc",
+            parent_id=str(parent_id),
+            order="created_at.asc,id.asc",
             limit=limit,
-            raw_filters=self._exclude_users_filter(excluded_user_ids),
-            **filters,
+            raw_filters=filters,
         )
         return self._to_app_comments(rows)
 
