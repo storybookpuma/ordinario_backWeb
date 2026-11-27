@@ -40,6 +40,9 @@
 
 - Activity requires the `202611270001_activity_feed_keyset.sql` migration before releasing the API. The older RPC stays in place for Home. Apply the new function and indexes first, confirm PostgREST sees the function, then test two consecutive pages with tied timestamps and a blocked account. On a populated database review index build impact before scheduling the deployment.
 - Consumers must treat `nextCursor` as opaque. Existing timestamp-only cursors can still resume at a strict time boundary; restart at the first page to recover any ties that an old cursor could not encode.
+- Community ranking uses the complete ratings aggregation, with deterministic entity-ID tie breaks in `202611270002_deterministic_community_ranking.sql`. It uses shared catalog metadata, not the logged-in user's Spotify connection. If the ranking RPC fails, Charts returns 503 and Home keeps the other sections with `topRatedUnavailable`.
+- The three profile views read exact favorite, follower and following totals from storage. Preview lengths are not totals.
+- Taste Profile reflects ratings/favorites that still exist and the latest review per item, not old events. Its Spotify comparisons use the recorded imported top-track sample, not the whole archive. Already saved profiles adopt the new calculation at the next normal recompute; no historical listening data is modified.
 - Wrapped uses half-open UTC month ranges. Rating metrics and top artists are month-scoped; the existing `favoritesCount` and `favoritesByType` remain lifetime totals.
 - Spotify link/unlink, sync and import invalidate per-user view caches after writing. Verify both API and worker point to the same Redis instance in staging. Unlink does not delete imported history.
 - Use a provider fixture to check that search still returns local matches when Spotify is unavailable. Local and provider offsets are supported, but a result mixing the two sources is not a frozen snapshot across pages.

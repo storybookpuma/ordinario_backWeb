@@ -1,3 +1,4 @@
+import importlib
 import unittest
 from datetime import date
 from unittest.mock import Mock, patch
@@ -8,7 +9,9 @@ from src.blueprints.mobile.home import (
     _ordered_releases,
     _rating_suggestions,
 )
+from src.services.community_ranking import build_community_ranking
 from src.services.spotify_home import fetch_spotify_home
+from src.utils.cache import TimedCache
 
 
 def card(entity_id, entity_type, release_date=None):
@@ -124,3 +127,109 @@ class SpotifyHomeTests(unittest.TestCase):
         )
         self.assertEqual([album["id"] for album in releases], ["matched-id", "matched-name", "today", "partial", "older"])
         self.assertEqual([album["id"] for album in releases if album.get("fromListeningArtist")], ["matched-id", "matched-name"])
+
+
+class MobileHomeRankingTests(unittest.TestCase):
+    def test_empty_ranking_skips_catalog(self):
+        repos = Mock()
+        repos.ratings.top_rated.return_value = []
+        self.assertEqual(build_community_ranking(repos, "song", 10, include_unlabeled=False), [])
+        repos.music_entities.find_many.assert_not_called()
+        repos.music_entities.find.assert_not_called()
+
+    def test_authenticated_home_batches_ranking_and_preserves_rating_order_and_fallback(self):
+        app_module = importlib.import_module("src.app")
+        repos = Mock()
+        repos.users.find_session_by_identity.return_value = {"_id": "alice", "following": []}
+        repos.taste_profiles.get_for_user.return_value = {}
+        repos.music_signals.list_for_user.return_value = []
+        repos.music_entities.recent_by_type.return_value = []
+        repos.ratings.client.rpc.return_value = []
+        ranked = [
+            {"_id": f"song-{index}", "averageRating": 4.876, "ratingCount": 16 - index,
+             "name": f"Rating name {index}", "image": "rating-image", "artist": "Rating artist"}
+            for index in range(10)
+        ]
+        ranked[-1]["name"] = "0123456789012345678901"
+
+        repos.ratings.top_rated.return_value = ranked
+        repos.music_entities.find_many.return_value = [
+            {"spotify_id": "song-5", "entity_type": "song", "name": "Catalog track 5"},
+            {"spotify_id": "song-0", "entity_type": "song", "name": "Catalog track 0",
+             "image": "catalog-image", "artist": "Catalog artist"},
+        ]
+        repos.music_entities.find.side_effect = AssertionError("Per-track catalog calls are not allowed")
+
+        app = app_module.create_app(
+            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None, "CREATE_DB_INDEXES": False},
+            repos=repos, cache=TimedCache(),
+        )
+        with app.app_context():
+            headers = {"Authorization": f"Bearer {app_module.create_session_token('alice')}"}
+        client = app.test_client()
+        self.assertEqual(client.get("/mobile/home").status_code, 401)
+        repos.ratings.top_rated.assert_not_called()
+
+        with (
+            patch("src.blueprints.mobile.home.get_valid_spotify_token", return_value=None),
+            patch("src.blueprints.mobile.home.get_spotify_app_token", return_value=None),
+            patch("src.blueprints.mobile.home.fetch_spotify_home", return_value={}),
+        ):
+            response = client.get("/mobile/home", headers=headers)
+            cached = client.get("/mobile/home", headers=headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(cached.status_code, 200)
+        self.assertEqual(cached.json, response.json)
+        self.assertEqual(response.json["source"], "read_model_personalized")
+        self.assertNotIn("topRatedUnavailable", response.json)
+        ranking = response.json["topRated"]
+        self.assertEqual([row["entityId"] for row in ranking], [f"song-{index}" for index in range(9)])
+        self.assertEqual(ranking[0], {
+            "entityId": "song-0", "entityType": "song", "name": "Catalog track 0", "image": "catalog-image",
+            "artist": "Catalog artist", "averageRating": 4.88, "ratingCount": 16,
+        })
+        self.assertEqual(ranking[1]["name"], "Rating name 1")
+        self.assertEqual(ranking[5]["name"], "Catalog track 5")
+        self.assertEqual(ranking[5]["image"], "rating-image")
+        self.assertEqual(ranking[5]["artist"], "Rating artist")
+        repos.ratings.top_rated.assert_called_once_with("song", 10)
+        repos.music_entities.find_many.assert_called_once_with("song", [f"song-{index}" for index in range(10)])
+        repos.music_entities.find.assert_not_called()
+
+    def test_home_preserves_other_sections_when_ranking_is_temporarily_unavailable(self):
+        app_module = importlib.import_module("src.app")
+        repos = Mock()
+        repos.users.find_session_by_identity.return_value = {"_id": "alice", "following": []}
+        repos.taste_profiles.get_for_user.return_value = {}
+        repos.music_signals.list_for_user.return_value = []
+        repos.music_entities.recent_by_type.side_effect = [
+            [{"spotify_id": "album-1", "entity_type": "album", "name": "Test album",
+              "image": "https://example.test/cover.jpg", "artist": "Test artist"}],
+            [],
+        ]
+        repos.ratings.client.rpc.return_value = []
+        repos.ratings.top_rated.side_effect = TimeoutError("rankings temporarily unavailable")
+        cache = TimedCache()
+        app = app_module.create_app(
+            {"TESTING": True, "IS_PRODUCTION": False, "REDIS_URL": None, "CREATE_DB_INDEXES": False},
+            repos=repos, cache=cache,
+        )
+        with app.app_context():
+            headers = {"Authorization": f"Bearer {app_module.create_session_token('alice')}"}
+        client = app.test_client()
+        with (
+            patch.object(cache, "set", wraps=cache.set) as cache_set,
+            patch("src.blueprints.mobile.home.get_valid_spotify_token", return_value=None),
+            patch("src.blueprints.mobile.home.get_spotify_app_token", return_value=None),
+            patch("src.blueprints.mobile.home.fetch_spotify_home", return_value={}),
+        ):
+            response = client.get("/mobile/home", headers=headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([album["id"] for album in response.json["albums"]], ["album-1"])
+        self.assertTrue(response.json["topRatedUnavailable"])
+        self.assertEqual(response.json["topRated"], [])
+        self.assertTrue(response.json["historyVerified"])
+        home_writes = [call for call in cache_set.call_args_list if call.args[0].startswith("mobile:home:")]
+        self.assertEqual([call.kwargs["ttl"] for call in home_writes], [15])

@@ -50,8 +50,8 @@ class SupabaseUsersRepository:
             return self.find_session_by_email(identity)
         return self.find_session_by_id(identity)
 
-    def find_by_username(self, username):
-        return self._to_app_user(self.client.select_one(self.table, username=username))
+    def find_by_username(self, username, include_social=True):
+        return self._to_app_user(self.client.select_one(self.table, username=username), include_social=include_social)
 
     def find_by_id(self, user_id, include_social=True):
         return self._to_app_user(self.client.select_one(self.table, id=user_id), include_social=include_social)
@@ -145,7 +145,7 @@ class SupabaseUsersRepository:
         rows = self.client.select(
             "user_similarity_edges",
             user_id=str(user_id),
-            order="score.desc,computed_at.desc",
+            order="score.desc,neighbor_id.asc",
             limit=max(limit * 3, limit),
         )
         filtered_rows = []
@@ -172,18 +172,28 @@ class SupabaseUsersRepository:
             suggestions.append({"user": user, "edge": row})
         return suggestions
 
+    def _social_counts(self, ids):
+        return {
+            str(row["user_id"]): {
+                "followers": int(row.get("follower_count") or 0),
+                "following": int(row.get("following_count") or 0),
+            }
+            for row in self.client.rpc("profile_social_counts", {"p_user_ids": ids})
+        }
+
+    def social_counts_for(self, user_id):
+        key = str(user_id)
+        return self._social_counts([key]).get(key, {"followers": 0, "following": 0})
+
     def _with_social_counts(self, users):
         ids = [str(user.get("_id") or user.get("id")) for user in users]
         if not ids:
             return users
-        counts = {
-            str(row["user_id"]): row
-            for row in self.client.rpc("profile_social_counts", {"p_user_ids": ids})
-        }
+        counts = self._social_counts(ids)
         for user, user_id in zip(users, ids):
             summary = counts.get(user_id) or {}
-            user["followerCount"] = int(summary.get("follower_count") or 0)
-            user["followingCount"] = int(summary.get("following_count") or 0)
+            user["followerCount"] = summary.get("followers", 0)
+            user["followingCount"] = summary.get("following", 0)
         return users
 
     def upsert_similarity_edges(self, user_id, edges):

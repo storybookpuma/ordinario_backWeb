@@ -22,6 +22,8 @@ from .utils.api import json_error, internal_error, get_json_body, get_string_fie
 from .utils.perf import now_ms, elapsed_ms, log_perf
 from .utils.cache import create_cache, invalidate_spotify_view_caches, invalidate_user_session_caches
 from .utils.session import get_session_user
+from .services.community_ranking import build_community_ranking
+from .services.profile_counts import build_profile_counts
 from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
 from .serializers import serialize_current_user, serialize_public_profile
 from .security import encrypt_token
@@ -657,7 +659,8 @@ def social_suggestions():
             profile["reason"] = f"{shared_count} favoritos en común" if shared_count else "Nuevo perfil para descubrir"
             candidates.append((score, profile))
 
-        suggestions = [profile for _, profile in sorted(candidates, key=lambda item: item[0], reverse=True)[:limit]]
+        candidates.sort(key=lambda item: (-item[0], item[1]["id"]))
+        suggestions = [profile for _, profile in candidates[:limit]]
         users_repository.upsert_similarity_edges(current_user_id, [
             {
                 "neighbor_id": profile.get("id"),
@@ -688,18 +691,14 @@ def get_profile_details():
         if cached is not None:
             return jsonify(cached), 200
 
-        user = users_repository.find_by_id(profile_id)
+        user = users_repository.find_by_id(profile_id, include_social=False)
         if not user:
             return jsonify({"message": "Perfil no encontrado"}), 404
 
         profile_data = serialize_public_profile(user, include_favorites=True)
         profile_data["favorites"] = get_user_favorites(user)
         profile_data["comments_enabled"] = True
-        profile_data["counts"] = {
-            "favorites": len(profile_data["favorites"]),
-            "followers": len(user.get("followers", []) or []),
-            "following": len(user.get("following", []) or []),
-        }
+        profile_data["counts"] = build_profile_counts(repositories, profile_id)
         current_app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
     except Exception:
@@ -715,18 +714,14 @@ def public_profile(username):
         return jsonify({"message": "Se requiere username"}), 400
 
     try:
-        user = users_repository.find_by_username(username)
+        user = users_repository.find_by_username(username, include_social=False)
         if not user:
             return jsonify({"message": "Perfil no encontrado"}), 404
 
         favorites = get_user_favorites(user)
         profile_data = serialize_public_profile(user)
         profile_data["favorites"] = favorites[:24]
-        profile_data["counts"] = {
-            "favorites": len(favorites),
-            "followers": len(user.get("followers", []) or []),
-            "following": len(user.get("following", []) or []),
-        }
+        profile_data["counts"] = build_profile_counts(repositories, user["_id"])
         return jsonify(profile_data), 200
     except Exception:
         logger.exception("Error al cargar perfil público")
@@ -916,69 +911,22 @@ def top_rated_charts():
     if entity_type not in ('song', 'album', 'artist'):
         return json_error("Tipo de entidad inválido.", 400, code="invalid_entity_type")
 
-    cache_key = f"charts:top_rated:{entity_type}:{limit}"
-    cached = current_app.extensions["cache"].get(cache_key)
-    if cached is not None:
-        return jsonify({"entityType": entity_type, "items": cached}), 200
-
+    cache = current_app.extensions["cache"]
+    cache_key = f"charts:top_rated:v2:{entity_type}:{limit}"
     try:
-        top_items = ratings_repository.top_rated(entity_type, limit)
-        entity_ids = [item["_id"] for item in top_items]
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return jsonify({"entityType": entity_type, "items": cached}), 200
 
-        # Enriquecer con metadata de Spotify si hay token disponible
-        metadata = {}
-        current_user = get_jwt_identity()
-        access_token = get_valid_spotify_token(current_user, users_repository)
-        if access_token and entity_ids:
-            try:
-                sp = spotipy.Spotify(auth=access_token, requests_timeout=15)
-                if entity_type == 'song':
-                    tracks = sp.tracks(entity_ids).get('tracks', [])
-                    for track in tracks:
-                        if track:
-                            metadata[track['id']] = {
-                                'name': track['name'],
-                                'image': track['album']['images'][0]['url'] if track['album']['images'] else None,
-                                'artist': ', '.join(a['name'] for a in track['artists']),
-                            }
-                elif entity_type == 'album':
-                    albums = sp.albums(entity_ids).get('albums', [])
-                    for album in albums:
-                        if album:
-                            metadata[album['id']] = {
-                                'name': album['name'],
-                                'image': album['images'][0]['url'] if album['images'] else None,
-                                'artist': ', '.join(a['name'] for a in album['artists']),
-                            }
-                elif entity_type == 'artist':
-                    artists = sp.artists(entity_ids).get('artists', [])
-                    for artist in artists:
-                        if artist:
-                            metadata[artist['id']] = {
-                                'name': artist['name'],
-                                'image': artist['images'][0]['url'] if artist['images'] else None,
-                            }
-            except Exception:
-                logger.exception("Error al enriquecer charts con Spotify")
-
-        results = []
-        for item in top_items:
-            meta = metadata.get(item["_id"], {})
-            results.append({
-                "entityId": item["_id"],
-                "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
-                "ratingCount": item["ratingCount"],
-                "name": meta.get("name") or item.get("name") or item["_id"],
-                "image": meta.get("image") or item.get("image"),
-                "artist": meta.get("artist") or item.get("artist"),
-            })
-
-        current_app.extensions["cache"].set(cache_key, results, ttl=600)
+        ranking = build_community_ranking(repositories, entity_type, limit)
+        # Keep the existing chart item contract; Home includes entityType.
+        results = [{key: value for key, value in item.items() if key != "entityType"} for item in ranking]
+        cache.set(cache_key, results, ttl=600)
         return jsonify({"entityType": entity_type, "items": results}), 200
 
     except Exception:
         logger.exception("Error al obtener charts")
-        return internal_error("Error al obtener los charts.")
+        return json_error("El ranking no está disponible por el momento.", 503, code="ranking_unavailable")
 
 
 @core.route('/wrapped/monthly', methods=['GET'])

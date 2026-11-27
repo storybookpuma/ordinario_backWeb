@@ -11,6 +11,9 @@ class SupabaseFavoritesRepository:
         rows = self.client.select(self.table, user_id=user["_id"], order="created_at.desc")
         return [self._to_app_favorite(row) for row in rows]
 
+    def count_for_user(self, user_id):
+        return self.client.count_exact(self.table, user_id=str(user_id))
+
     def list_for_users(self, user_ids):
         ids = [str(user_id) for user_id in user_ids if user_id]
         if not ids:

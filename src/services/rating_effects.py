@@ -17,9 +17,7 @@ def _invalidate_rating_cache(cache, entity_type, entity_id, user_id):
         if user_id:
             cache.delete(entity_state_cache_key(user_id, entity_type, entity_id))
         cache.delete_prefix("mobile:entity_public:")
-        cache.delete(f"charts:top_rated:{entity_type}:10")
-        cache.delete(f"charts:top_rated:{entity_type}:20")
-        cache.delete(f"charts:top_rated:{entity_type}:50")
+        cache.delete_prefix(f"charts:top_rated:v2:{entity_type}:")
         cache.delete_prefix("activity:")
 
 

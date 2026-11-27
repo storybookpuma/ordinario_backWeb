@@ -78,45 +78,18 @@ class SupabaseRatingsRepository:
         return {row["entity_id"] for row in rows}
 
     def top_rated(self, entity_type, limit=20):
-        try:
-            rows = self.client.rpc("top_rated_entities", {
-                "p_entity_type": entity_type,
-                "p_limit": limit,
-            }) or []
-            return [{
-                "_id": row["entity_id"],
-                "averageRating": row.get("average_rating") or 0,
-                "ratingCount": row.get("rating_count") or 0,
-                "name": row.get("name"),
-                "image": row.get("image"),
-                "artist": row.get("artist"),
-            } for row in rows]
-        except Exception:
-            pass
-
-        rows = self.client.select(self.table, entity_type=entity_type, limit=1000)
-        grouped = {}
-        for row in rows:
-            eid = row["entity_id"]
-            if eid not in grouped:
-                grouped[eid] = {"ratings": [], "count": 0, "name": row.get("name"), "image": row.get("image"), "artist": row.get("artist")}
-            grouped[eid]["ratings"].append(row["rating"])
-            grouped[eid]["count"] += 1
-
-        results = []
-        for eid, data in grouped.items():
-            avg = sum(data["ratings"]) / len(data["ratings"])
-            results.append({
-                "_id": eid,
-                "averageRating": avg,
-                "ratingCount": data["count"],
-                "name": data["name"],
-                "image": data["image"],
-                "artist": data["artist"],
-            })
-
-        results.sort(key=lambda x: (-x["averageRating"], -x["ratingCount"]))
-        return results[:limit]
+        rows = self.client.rpc("top_rated_entities", {
+            "p_entity_type": entity_type,
+            "p_limit": limit,
+        })
+        return [{
+            "_id": row["entity_id"],
+            "averageRating": float(row["average_rating"]),
+            "ratingCount": int(row["rating_count"]),
+            "name": row.get("name"),
+            "image": row.get("image"),
+            "artist": row.get("artist"),
+        } for row in rows]
 
     def _to_app_rating(self, rating):
         if not rating:

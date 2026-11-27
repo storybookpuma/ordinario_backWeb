@@ -5,6 +5,7 @@ from flask import current_app, jsonify
 from flask_jwt_extended import jwt_required
 
 from ...services.entitlements import is_plus_user
+from ...services.profile_counts import build_profile_counts
 from ...utils.timestamp_cursor import encode_timestamp_cursor
 from ...utils.api import internal_error, rate_limit
 from ...utils.cache import MOBILE_CACHE_VERSION
@@ -129,10 +130,7 @@ def _build_mobile_profile_payload(repos, user):
         "favorites": favorites,
         "tasteWall": _build_taste_wall_payload(repos, user_id, limit=50),
         "followingUsers": following_users,
-        "stats": {
-            "favorites": len(favorites),
-            "following": len(user.get("following") or []),
-        },
+        "stats": build_profile_counts(repos, user_id),
         "sync": _spotify_sync_state(user),
     }
 

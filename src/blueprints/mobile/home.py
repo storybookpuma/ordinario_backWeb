@@ -6,12 +6,12 @@ from flask import current_app, jsonify
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from ...services.artist_releases import recent_cached_artist_releases
+from ...services.community_ranking import build_community_ranking
 from ...services.music_catalog import (
     entity_card,
     get_spotify_app_token,
     is_displayable_card,
     is_incomplete_entity,
-    looks_like_raw_id,
     resolve_music_entity,
 )
 from ...services.spotify_home import fetch_spotify_home
@@ -327,34 +327,19 @@ def _blend_fresh_home_payload(live, fallback, listening_artists=(), cached_relea
     }
 
 
-def _build_top_rated(repos):
-    results = []
-    for item in repos.ratings.top_rated("song", 10):
-        entity_id = item["_id"]
-        row = repos.music_entities.find("song", entity_id)
-        card = entity_card(row) if row else {}
-        name = card.get("name") or item.get("name")
-        if not name or looks_like_raw_id(name):
-            continue
-        results.append({
-            "entityId": entity_id,
-            "entityType": "song",
-            "averageRating": round(item["averageRating"], 2) if item["averageRating"] else 0,
-            "ratingCount": item["ratingCount"],
-            "name": name,
-            "image": card.get("image") or item.get("image"),
-            "artist": card.get("artist") or item.get("artist"),
-        })
-    return results
-
-
 def build_db_home(repos, user, seed=None, personal_overlay=None, access_token=None):
     """Build home feed exclusively from database (read model fallback)."""
     seed = _home_seed(user["_id"]) if seed is None else seed
     personal_overlay = personal_overlay or _build_personal_home_overlay(repos, user, seed)
     albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=80), access_token=access_token, max_resolve=4)
     artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=80), access_token=access_token, max_resolve=4)
-    top_rated = _build_top_rated(repos)
+    ranking_status = {}
+    try:
+        top_rated = build_community_ranking(repos, "song", 10, include_unlabeled=False)
+    except Exception:
+        current_app.logger.warning("Home could not load community rankings", exc_info=True)
+        top_rated = []
+        ranking_status["topRatedUnavailable"] = True
 
     following_ids = user.get("following", [])
     relevant_ids = list(set(following_ids + [str(user["_id"])]))
@@ -394,6 +379,7 @@ def build_db_home(repos, user, seed=None, personal_overlay=None, access_token=No
         "moreAlbums": _additional_cards(releases[:20], (personal_overlay.get("moreAlbums") or []) + releases[20:] + albums_with_images),
         "moreArtists": _interleave_pools([personal_overlay.get("moreArtists"), mixed_artists[20:], artists_with_images[20:]], 20, seed + 17),
         "topRated": top_rated,
+        **ranking_status,
         "activity": activity,
         "source": "read_model_personalized",
         "degraded": True,
@@ -415,12 +401,15 @@ def build_mobile_home(repos, user, identity):
     listening_artists = [*(live.get("artists") or []), *personal["listeningArtists"]]
     artist_ids = list(dict.fromkeys(artist["id"] for artist in listening_artists if artist.get("id")))[:10]
     cached_releases = recent_cached_artist_releases(repos, artist_ids)
+    # Avoid retrying the whole feed on every request, but refresh a transient
+    # ranking failure much sooner than a healthy feed.
+    ranking_unavailable = fallback.get("topRatedUnavailable", False)
     if has_live_data:
-        return _blend_fresh_home_payload(live, fallback, listening_artists, cached_releases), 300
+        return _blend_fresh_home_payload(live, fallback, listening_artists, cached_releases), (15 if ranking_unavailable else 300)
     if cached_releases:
         releases = _ordered_releases([*cached_releases, *fallback["albums"], *fallback["moreAlbums"]], listening_artists)
         fallback["albums"], fallback["moreAlbums"] = releases[:20], releases[20:40]
-    return fallback, 180
+    return fallback, (15 if ranking_unavailable else 180)
 
 
 @jwt_required()
