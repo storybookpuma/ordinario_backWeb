@@ -1,12 +1,14 @@
 from src.services.artist_releases import artist_releases_from_spotify
 from src.services.music_catalog import get_spotify_app_token
-from src.utils.cache import MOBILE_CACHE_VERSION, mobile_entity_public_cache_key
+from src.utils.cache import MOBILE_CACHE_VERSION, invalidate_mobile_entity_public_cache
 
 
 def refresh_artist_releases(artist_id, max_items=100, force=False):
     from src.app import app
 
     with app.app_context():
+        if not app.config.get("SPOTIFY_PERSONAL_FEATURES", True):
+            return {"artistId": artist_id, "refreshed": False, "reason": "persistent_catalog_disabled"}
         repos = app.extensions["repositories"]
         cache = app.extensions.get("cache")
         if getattr(repos, "artist_releases", None) and not repos.artist_releases.should_refresh(artist_id, force=force):
@@ -26,7 +28,7 @@ def refresh_artist_releases(artist_id, max_items=100, force=False):
             if getattr(repos, "artist_releases", None):
                 repos.artist_releases.mark_refresh_completed(artist_id, len(albums), len(singles))
             if cache:
-                cache.delete(mobile_entity_public_cache_key("artist", artist_id))
+                invalidate_mobile_entity_public_cache(cache, "artist", artist_id)
                 cache.delete_prefix(f"mobile:artist_releases:{MOBILE_CACHE_VERSION}:{artist_id}:")
             return {
                 "artistId": artist_id,

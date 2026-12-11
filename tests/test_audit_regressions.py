@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 from requests import Timeout
+from spotipy.exceptions import SpotifyException
 from redis.exceptions import RedisError
 
 from src.repositories.supabase_client import SupabaseRestClient
@@ -40,7 +41,7 @@ class AuditRouteTests(unittest.TestCase):
         self.client = self.app.test_client()
 
     def test_artist_fallback_limit_does_not_change_shared_cache_or_refetch_spotify(self):
-        row = {"name": "Local artist"}
+        row = {"name": "Local artist", "image": "cover"}
         self.repos.ratings.summarize_entity.return_value = {}
         self.repos.ratings.find_user_rating.return_value = None
         self.repos.favorites.exists.return_value = False
@@ -82,7 +83,127 @@ class AuditRouteTests(unittest.TestCase):
             self.assertEqual(result.json["source"], "hybrid")
             self.assertEqual([call.kwargs["offset"] for call in provider.call_args_list], [6, 6])
             self.repos.music_entities.search.assert_called_with("song", "track", limit=3, offset=6)
-            self.repos.music_entities.insert_search_cards.assert_called_once()
+            self.repos.music_entities.insert_search_cards.assert_not_called()
+
+    def test_empty_catalog_timeout_or_429_is_retryable_and_no_match_stays_empty(self):
+        self.repos.music_entities.search.return_value = []
+        route = "/search?type=album&q=new"
+        with (
+            patch.object(search, "get_valid_spotify_token", return_value=None),
+            patch.object(search, "get_spotify_app_token", return_value="app-token"),
+            patch.object(search, "spotify_search_results", side_effect=[
+                Timeout(), SpotifyException(429, -1, "rate limited"), [],
+            ]) as provider,
+        ):
+            for _ in range(2):
+                error = self.client.get(route, headers=self.headers)
+                self.assertEqual(error.status_code, 503)
+                self.assertEqual(error.json["code"], "catalog_unavailable")
+            empty = self.client.get(route, headers=self.headers)
+            self.assertEqual(empty.status_code, 200)
+            self.assertEqual(empty.json["results"], [])
+            self.client.get(route, headers=self.headers)
+            self.assertEqual(provider.call_count, 3)
+            self.assertEqual(provider.call_args.args[-1], "app-token")
+
+    def test_missing_application_token_does_not_look_like_no_matches(self):
+        self.repos.music_entities.search.return_value = []
+        with (
+            patch.object(search, "get_valid_spotify_token", return_value=None),
+            patch.object(search, "get_spotify_app_token", return_value=None),
+            patch.object(search, "spotify_search_results") as provider,
+        ):
+            response = self.client.get("/search?type=artist&q=new", headers=self.headers)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["code"], "catalog_unavailable")
+        provider.assert_not_called()
+
+    def test_catalog_detail_retries_after_429_then_caches_complete_response(self):
+        self.repos.ratings.summarize_entity.return_value = {}
+        self.repos.ratings.find_user_rating.return_value = None
+        self.repos.favorites.exists.return_value = False
+        self.repos.comments.count_for_entity.return_value = 0
+        self.repos.music_entities.find.return_value = None
+        self.repos.music_entities.upsert.side_effect = lambda kind, identifier, name, **fields: {
+            "entity_type": kind, "spotify_id": identifier, "name": name, **fields
+        }
+        provider = MagicMock()
+        provider.album.side_effect = [
+            SpotifyException(429, -1, "rate limited"),
+            {"name": "Recovered Album", "artists": [{"id": "demo", "name": "Demo Artist"}],
+             "images": [{"url": "https://example.test/cover"}], "total_tracks": 1,
+             "tracks": {"items": [{"id": "track-1", "name": "Demo track"}]}},
+        ]
+        route = "/mobile/entity/album/one"
+        with (
+            patch("src.blueprints.mobile.entities.get_valid_spotify_token", return_value=None),
+            patch("src.blueprints.mobile.entities.get_spotify_app_token", return_value="app-token"),
+            patch("src.services.music_catalog.spotipy.Spotify", return_value=provider),
+        ):
+            error = self.client.get(route, headers=self.headers)
+            self.assertEqual(error.status_code, 503)
+            self.assertEqual(error.json["code"], "catalog_entity_unavailable")
+            for _ in range(2):
+                response = self.client.get(route, headers=self.headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json["album"]["name"], "Recovered Album")
+            self.assertEqual(provider.album.call_count, 2)
+
+    def test_market_unavailable_track_keeps_detail_and_review_count_per_market(self):
+        from src.utils.cache import invalidate_mobile_entity_public_cache, mobile_entity_public_cache_key
+
+        self.repos.ratings.summarize_entity.return_value = {}
+        self.repos.ratings.find_user_rating.return_value = None
+        self.repos.favorites.exists.return_value = False
+        self.repos.comments.count_for_entity.return_value = 2
+        self.repos.music_entities.find.return_value = None
+        fixture = {"name": "Fixture track", "artists": [{"name": "Fixture Artist"}],
+                   "album": {"images": [{"url": "https://example.test/art"}]}}
+        provider = MagicMock()
+
+        def fetch_track(identifier, market=None):
+            self.assertEqual(identifier, "demo")
+            if market == "JP":
+                raise SpotifyException(404, -1, "market unavailable")
+            return {**fixture, "is_playable": True}
+
+        provider.track.side_effect = fetch_track
+        with (
+            patch("src.blueprints.mobile.entities.get_spotify_app_token", return_value="app-token"),
+            patch("src.services.music_catalog.spotipy.Spotify", return_value=provider),
+        ):
+            for market, available in (("mx", True), ("JP", False), ("MX", True)):
+                response = self.client.get("/mobile/entity/song/demo", headers={
+                    **self.headers, "X-Catalog-Market": market,
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertIs(response.json["song"]["playbackAvailable"], available)
+                self.assertEqual(response.json["song"]["commentCount"], 2)
+                self.assertEqual(response.json["song"]["id"], "demo")
+            self.assertEqual([c.kwargs.get("market") for c in provider.track.call_args_list], ["MX", "JP", None])
+        invalidate_mobile_entity_public_cache(self.cache, "song", "demo")
+        self.assertIsNone(self.cache.get(mobile_entity_public_cache_key("song", "demo", "MX")))
+        self.assertIsNone(self.cache.get(mobile_entity_public_cache_key("song", "demo", "JP")))
+
+    def test_known_partial_album_remains_visible_and_is_not_cached(self):
+        self.repos.ratings.summarize_entity.return_value = {}
+        self.repos.ratings.find_user_rating.return_value = None
+        self.repos.favorites.exists.return_value = False
+        self.repos.comments.count_for_entity.return_value = 0
+        row = {"name": "Known Album", "image": "cover", "artist": "Demo Artist",
+               "metadata": {"total_tracks": 1, "tracks": []}}
+        complete = {**row, "metadata": {"total_tracks": 1, "tracks": [{"id": "track-1"}]}}
+        with (
+            patch("src.blueprints.mobile.entities.resolve_music_entity", return_value=row),
+            patch("src.blueprints.mobile.entities.ensure_album_tracks", side_effect=[row, complete]) as enrich,
+            patch("src.blueprints.mobile.entities.get_valid_spotify_token", return_value=None),
+            patch("src.blueprints.mobile.entities.get_spotify_app_token", return_value="app-token"),
+        ):
+            for expected in ([], [{"id": "track-1"}], [{"id": "track-1"}]):
+                response = self.client.get("/mobile/entity/album/one", headers=self.headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json["album"]["tracks"], expected)
+            self.assertEqual(enrich.call_count, 2)
 
     def test_spotify_search_keeps_legal_provider_limit_and_advances_offset(self):
         provider = MagicMock()

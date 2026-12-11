@@ -6,6 +6,7 @@ from requests import RequestException
 import logging
 import hashlib
 
+from .community_rules import has_accepted_rules, rules_required
 from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
 from ..utils.api import (
     get_json_body,
@@ -17,12 +18,16 @@ from ..utils.api import (
     json_error,
 )
 from ..serializers import serialize_public_comment
-from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, mobile_entity_public_cache_key
+from ..spotify_integration import spotify_personal_features_enabled
+from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, invalidate_mobile_entity_public_cache
+from ..utils.session import profile_hidden
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint("comments", __name__, url_prefix="/<entity_type>/<entity_id>")
+REVIEW_ENTITY_TYPES = {"song", "album", "artist"}
+REVIEW_TITLE_LIMIT = 80
 
 
 def _get_repos():
@@ -38,7 +43,7 @@ def _resolve_entity_read(entity_type, entity_id):
     repos = _get_repos()
     if entity_type == "profile":
         entity_obj_id = repos.users.get_profile_entity_id(entity_id)
-        if not entity_obj_id:
+        if not entity_obj_id or profile_hidden(repos, entity_obj_id):
             return None
         return entity_obj_id
     return entity_id
@@ -75,7 +80,7 @@ def _invalidate_comments_cache(entity_type, entity_id):
 def _invalidate_comment_count_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache and entity_type != "profile":
-        cache.delete(mobile_entity_public_cache_key(entity_type, entity_id))
+        invalidate_mobile_entity_public_cache(cache, entity_type, entity_id)
 
 
 def _root_notification_id(repos, comment, entity_type, entity_id):
@@ -125,6 +130,14 @@ def add_comment(entity_type, entity_id):
         image = get_string_field(data, "image", required=False, max_length=1000)
         artist = get_string_field(data, "artist", required=False, max_length=200)
         parent_id = get_string_field(data, "parent_id", required=False, max_length=120)
+        if entity_type in REVIEW_ENTITY_TYPES and not spotify_personal_features_enabled():
+            name = image = artist = None
+        is_review = entity_type in REVIEW_ENTITY_TYPES and not parent_id
+        review_title = get_string_field(data, "review_title", required=is_review, max_length=REVIEW_TITLE_LIMIT)
+        if review_title and not is_review:
+            return json_error("Solo las reseñas pueden tener título.", 400)
+        if is_review and not has_accepted_rules(user):
+            return rules_required()
 
         entity_obj_id = _resolve_entity_read(entity_type, entity_id)
         if entity_obj_id is None:
@@ -146,6 +159,8 @@ def add_comment(entity_type, entity_id):
         }
         if parent_id:
             comment["parent_id"] = parent_id
+        if review_title:
+            comment["review_title"] = review_title
 
         rating = repos.ratings.find_user_rating(entity_type, entity_id, user["_id"])
         parent_comment = repos.comments.find_for_entity(parent_id, entity_type, entity_obj_id, include_parent=True) if parent_id else None
@@ -176,6 +191,32 @@ def add_comment(entity_type, entity_id):
     except Exception:
         logger.exception("Error al agregar comentario")
         return internal_error("Error al agregar el comentario.")
+
+
+@bp.patch("/comments/<uuid:comment_id>")
+@jwt_required()
+@rate_limit(60)
+def update_review_title(entity_type, entity_id, comment_id):
+    if entity_type not in REVIEW_ENTITY_TYPES:
+        return json_error("Solo las reseñas pueden tener título.", 400)
+
+    data = get_json_body()
+    title = get_string_field(data, "review_title", max_length=REVIEW_TITLE_LIMIT)
+
+    repos = _get_repos()
+    user = _find_basic_user(repos, get_jwt_identity())
+    if not user:
+        return json_error("Usuario no encontrado.", 404)
+
+    try:
+        if not repos.comments.set_review_title(comment_id, entity_type, entity_id, user["_id"], title):
+            return json_error("Esta reseña no está disponible.", 404)
+    except RequestException:
+        logger.exception("Error al actualizar el título de una reseña")
+        return internal_error("No se pudo guardar el título.")
+
+    invalidate_after_write("review title update", lambda: _invalidate_comments_cache(entity_type, entity_id))
+    return jsonify({"review_title": title}), 200
 
 
 @bp.route("/comments/<comment_id>", methods=["DELETE"])

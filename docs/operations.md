@@ -16,8 +16,8 @@
 
 1. Back up the database; verify backup retention/restore procedure in Supabase Dashboard.
 2. Compare all repository migrations with the target catalog. Apply pending ones in order.
-3. Stop/drain old Spotify import workers: their argument format and staging contract changed.
-4. Deploy API and worker from the same backend commit.
+3. Drain workers using any pre-staging import job format before changing the job implementation. For the queue split alone, keep the existing compatible worker running.
+4. Deploy API and workers from the same backend commit; follow the queue migration order below.
 5. Release the frontend using authenticated `POST /auth/spotify/link/start` and `POST /auth/spotify/link/status`.
    Keep the prior authenticated `/auth/spotify/start` and `/auth/spotify/exchange` endpoints while existing clients may call them. The old email-state flow is unsupported.
 6. Verify `/readyz`, one test login + Spotify reconnect, import and ownership checks.
@@ -29,12 +29,35 @@
 - `REDIS_URL` must use persistent Redis with **noeviction** for JWT revocations, OAuth and RQ.
   Do not run FLUSHDB or clear the shared cache on a live environment.
   Separate caches from security/queue storage before allowing eviction or adding heavy workloads.
-- Render web and RQ worker share the same Redis, Supabase and encryption settings.
-- `CORS_ORIGINS` required. Configure it on the worker too because it imports the Flask app.
+- Render web and both RQ workers share the same Redis, Supabase and encryption settings.
+- `CORS_ORIGINS` required. Configure it on both workers too because it imports the Flask app.
 - `DATABASE_PROVIDER` was removed from the blueprint: the repository factory is Supabase-only.
 - `spotify-imports` is private. No client-side bucket policies or service keys in frontend.
 - RQ jobs: queued TTL one hour, import timeout 30 minutes; no automatic import retry after an ambiguous commit.
+  Keep `--with-scheduler` on both Spotify workers so interval-based RQ retries are promoted back to the queue.
   Failed uploads can be submitted again; completed batch publication is idempotent.
+
+## Spotify queue rollout and rollback
+
+- `songbox-worker` listens only to `spotify`: Spotify sync, taste recomputation, artist refresh and previously queued imports. Leave it running; existing import jobs still run there normally.
+- `songbox-import-worker` listens only to `spotify-imports`: new history import jobs. The queue name is independent of the private Storage bucket, even if they currently share a name.
+- **Roll out:** provision the dedicated worker first, with the same Redis URL/database and Supabase, Storage, JWT, CORS and token-encryption settings as the current worker. Confirm both workers have live heartbeats and the new one listens only to its new queue. Then deploy the API that routes uploads there. Do not move, discard or duplicate existing jobs. Import status looks up the job UUID in shared Redis and checks job type/ownership regardless of queue.
+- **Rollback:** restore the earlier API routing first (new uploads return to `spotify`). Keep both workers and their credentials until the new import queue's queued, running, deferred and scheduled jobs are drained. Preserve Redis and job TTLs; do not clear either queue or re-enqueue uploaded history blindly. Remove the extra worker only after the drain if rolling back the architecture.
+- **Local:** `python -m scripts.local_dev dev` starts either missing worker; start them individually with `worker` and `import-worker`. With no Redis in explicitly local/dev mode, the existing synchronous import still works.
+- Monitor heartbeat plus oldest queued job age on both lanes after rollout; a healthy shared Redis alone does not prove an import worker is running.
+
+## Spotify sync outcomes
+
+Only a completed sync advances the last-successful-sync timestamp. Partial
+work retains saved records and reports per-section status. New clients read
+the sync outcome in the inline response or the finished job's result, not
+from the outer worker status alone. A Spotify 429 stops the rest of that
+sync and applies a per-account Retry-After cooldown; this is not a global
+Spotify quota limiter. The provider-page cap for large saved/followed
+libraries is reported as partial, not a complete copy. Catalog rows are
+inserted in batches without replacing existing metadata; signal writes
+remain per item. In staging, test a full sync and a partial provider fixture,
+then verify that only the full sync advances the timestamp.
 
 ## Read-model checks
 
@@ -104,6 +127,52 @@ test/admin DB connection. It does not insert real Spotify data and rolls back al
   and the critical shell-quote finding); Expo/Jest transitive advisories still require an SDK/tooling
   upgrade plan. Never use `npm audit fix --force` to downgrade Expo or bypass native compatibility.
 
+## Journal date jump compatibility
+
+Install migration 202611280003 before using the current Journal API if it is
+not already installed. The date jump itself adds no migration. Deploy the
+backend before enabling the updated clients: the first authenticated
+/profile/journal request can send before as a timezone-qualified RFC3339
+instant. The bound is exclusive, and the response echoes it as appliedBefore.
+Send only kind and the returned cursor for later pages, never before with a
+cursor. Older unbounded clients keep the previous response contract. Updated
+clients should show a recoverable error if the server does not confirm the
+date bound rather than displaying an unfiltered timeline as filtered.
+
+## Local read-path baseline (second audit)
+
+The Home fixture used 12,000 ratings, 600 catalog rows, local PostgreSQL 18 /
+PostgREST / Redis, and a 35 ms synthetic Spotify adapter. Ten concurrent cold
+requests for one account changed from ten feed builds to one; application-level
+requests still return the same personalized document. The warm run made no
+PostgREST or Spotify requests. Misses for distinct accounts do not share
+personalized work. This local benchmark does not establish production latency
+or capacity; confirm with 1/10/50 users in staging before changing query budgets.
+
+Home cache waiters can read the winner's response without taking its lock.
+The wait budget is 450 ms (Redis transport latency is additional). Past that
+budget Home retains its existing read path, but the contender does not overwrite
+the winning cache. The mobile_home events distinguish cache hits, coalesced hits
+and fallback after a coalescing timeout.
+
+Cold Home requests from distinct viewers reuse only public catalog rows and a
+community song ranking (up to 30 seconds). Personalized activity, Spotify
+responses, provider-assisted enrichment, recommendations and reading history
+are never put into that shared snapshot. A successful song rating advances
+the projection namespace; failed rankings are not shared. Reused input age
+is subtracted from the existing private response TTL. Existing cached private
+responses continue to use their original invalidation and TTL rules.
+In the same local fixture, 20 cold accounts returned identical complete JSON
+before/after while total PostgREST calls fell from 180 to 104, including
+top-rated queries from 20 to 1. Spotify still runs once per cold account.
+
+Activity still reloads block relationships in both directions on every
+request, through a single PostgREST call. With 24,000 seeded events, PostgREST
+calls per request changed from 5 to 4 on the cold path and 2 to 1 with both
+caches warm. The order and cursor contract are unchanged. Validate both feed
+scopes and immediate block/unblock in staging. Do not cache the block graph
+independently or treat missing graph data as an empty block list.
+
 ## Render discovery
 
 The local frontend env points to `ordinario-backweb-1.onrender.com`, while the fallback used
@@ -111,3 +180,107 @@ The local frontend env points to `ordinario-backweb-1.onrender.com`, while the f
 returned 404 for both readiness routes. Neither result confirms a healthy current deployment.
 Verify services/Redis/worker in Render Dashboard before deploying; repository YAML is desired
 configuration, not proof of provisioned infrastructure.
+
+
+## Launch mode without linking Spotify
+
+This is a release configuration, not a production migration or permission from Spotify.
+
+- Set `SPOTIFY_PERSONAL_FEATURES=false` for the backend and workers, and build the
+  frontend with `EXPO_PUBLIC_SPOTIFY_PERSONAL_FEATURES=false`. Development keeps
+  the existing personal flows unless explicitly disabled. In release mode the
+  personal OAuth, playback polling, sync, archive import, and derived Plus features
+  stay off; unlinking remains available and the monthly recap uses first-party
+  ratings and favorites. The public Diary filters provider plays before paging.
+- Apply `202612090001_catalog_item_identity.sql` and
+  `202612090002_public_journal_own_activity.sql` to an isolated staging database
+  before exercising this mode. The first migration backfills stable internal IDs
+  and provider aliases, but existing client routes still use their compatible
+  external IDs. It is not a MusicBrainz migration or a cross-provider matching system.
+- Search provider results use a shared short-lived cache for the app token and
+  account-scoped provider cache for linked sessions. Failed/limited searches do
+  not become successful empty provider cache entries. Home shares only the app's
+  public releases; account-specific portions are still scoped to the viewer.
+  Provider search, detail and discography reads no longer hydrate persistent
+  catalog rows. In release mode new review/rating/favorite writes do not copy
+  client-supplied catalog presentation metadata.
+- Before public launch: confirm Spotify's authorization for display use and
+  verify the client tier; finish per-item attribution, links and unmodified
+  artwork; clear the chosen public name, verify the real unlinked iPhone
+  workflow, and review retention/remediation of legacy catalog and linked-user
+  data with a backup and explicit approval. Neither the flags nor the
+  migrations purge legacy data. Do not send the release to production based
+  only on the isolated test results.
+
+El [checklist de lanzamiento público](public-release-checklist.md) detalla acceso, diseño, retención, pruebas y decisiones pendientes. La referencia vigente para la solicitud pública es el nivel Business anunciado en diciembre de 2026.
+
+### Baja de cuenta
+
+Aplica la migración `202612100001_account_deletion.sql` antes de desplegar la API y
+el cliente. La página pública que acepta solicitudes autenticadas está en
+`/account/delete` del origen HTTPS de la API. Ajustes utiliza `DELETE /account`.
+La baja elimina en una transacción la cuenta, sus relaciones y sus publicaciones.
+Las copias de seguridad siguen la política de retención del entorno. La baja de
+SongBox y la cancelación de una suscripción en la tienda son operaciones distintas.
+
+La API intenta limpiar cachés, avatar y archivos temporales al confirmar la baja.
+Programa `flask --app src.app retry-account-cleanup` periódicamente en el entorno de
+la API y supervisa su código de salida. Cada ejecución procesa hasta 100 solicitudes.
+Las filas pendientes en `account_deletion_cleanup` permiten reintentar tras fallos
+de Storage o Redis. Verifica la lectura y eliminación en ambos buckets con una
+cuenta ficticia antes de publicar la URL en las tiendas.
+
+### Recuperación de contraseña
+
+Aplica `202612100002_password_recovery.sql` antes de actualizar API y worker.
+Configura en ambos `PASSWORD_RESET_ORIGIN` (origen HTTPS de la API accesible
+desde el teléfono), `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`,
+`SMTP_FROM` y, si el servidor exige autenticación, `SMTP_USERNAME` y
+`SMTP_PASSWORD`. Usa un remitente autorizado por tu servicio. Se admiten
+STARTTLS (`starttls`) y TLS implícito (`ssl`). Solo en desarrollo se admite
+`plain` con un receptor de pruebas. Para probar desde iPhone, el origen local
+debe usar la dirección LAN del backend.
+
+El worker corto de Render escucha `account-mail` y `spotify`. En local
+arráncalo con `rq worker --with-scheduler --url "$REDIS_URL" account-mail spotify`.
+Supervisa la antigüedad y los fallos de la cola. Una petición aceptada significa
+que se procesará la solicitud. El envío depende del worker y del servidor SMTP.
+
+La URL del correo abre el formulario de la API en el navegador. El secreto viaja
+en el fragmento y se envía al servidor al confirmar la nueva contraseña.
+PostgreSQL guarda su resumen, comprueba el vencimiento de 30 minutos y consume
+el enlace junto con el cambio en una transacción. Un nuevo correo reemplaza
+el enlace anterior. Comprueba la recepción en un buzón del entorno de destino.
+
+### Moderación de reseñas
+
+Aplica `202612110001_review_moderation.sql` antes de actualizar la API y el cliente.
+Para asignar la cola, un administrador agrega el UUID de una cuenta existente
+a `public.review_moderators(user_id)` desde el entorno de administración.
+Para retirar el permiso, elimina esa fila. La API comprueba el permiso al leer
+la cola y PostgreSQL lo vuelve a comprobar al decidir. Asigna una persona
+responsable de revisar **Ajustes → Reportes de reseñas**.
+
+El moderador ve hasta 30 pendientes, primero los más antiguos. Los casos propios
+se reservan para otro moderador. Cada decisión requiere un motivo que podrá leer
+quien reportó. Al retirar una reseña, su autor también puede consultar el motivo.
+La retirada elimina el hilo con sus respuestas y reacciones, quita la reseña
+fijada y deja la calificación independiente. La desestimación conserva el hilo.
+La tabla de reportes registra decisión, moderador y fecha. El historial en el
+cliente muestra los 30 reportes más recientes. Para verificar ambos recorridos
+en infraestructura desechable, ejecuta la prueba `test_moderation_workflow.py`
+con `SONGBOX_MODERATION_QA=isolated`.
+
+### Reportes de perfiles y usuarios bloqueados
+
+Aplica `202612110002_profile_safety.sql` antes de actualizar la API y el cliente.
+Desde un perfil, una persona con sesión iniciada puede reportar el nombre, el
+avatar u otro problema aunque la cuenta no haya publicado reseñas. El reporte
+se consulta en Ajustes → Reportes. Un moderador ajeno al caso puede revisar el
+nombre, el avatar y el motivo, y registrar una revisión o una desestimación.
+El reporte por sí solo conserva la cuenta y sus publicaciones.
+
+Ajustes → Usuarios bloqueados lista los bloqueos iniciados por la cuenta actual.
+Un bloqueo quita los seguimientos en ambas direcciones. Desbloquear habilita
+de nuevo el seguimiento solamente si la otra cuenta tampoco mantiene un bloqueo.
+Los enlaces de perfiles públicos siguen siendo consultables sin sesión.

@@ -1,4 +1,6 @@
+import hashlib
 import logging
+import re
 
 try:
     import redis
@@ -12,6 +14,17 @@ except ImportError:  # pragma: no cover - optional production dependency
     Retry = None
 
 logger = logging.getLogger(__name__)
+
+SPOTIFY_SHORT_QUEUE = "spotify"
+SPOTIFY_IMPORT_QUEUE = "spotify-imports"
+
+
+def stable_job_id(namespace, subject):
+    """Build a deterministic, RQ-safe id without putting arbitrary input in keys."""
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", namespace):
+        raise ValueError("Invalid job ID namespace")
+    digest = hashlib.sha256(str(subject).encode("utf-8")).hexdigest()
+    return f"songbox-{namespace}-{digest}"
 
 
 def create_redis_connection(redis_url):

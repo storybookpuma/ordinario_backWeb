@@ -1,3 +1,6 @@
+from datetime import datetime
+
+
 class SupabaseUsersRepository:
     table = "app_users"
     follows_table = "follows"
@@ -9,6 +12,17 @@ class SupabaseUsersRepository:
     @staticmethod
     def _is_email(identity):
         return "@" in str(identity)
+
+    def session_subject_since(self, identity):
+        filters = {"email": identity} if self._is_email(identity) else {"id": identity}
+        row = self.client.select_one(self.table, columns="id,created_at,password_changed_at", **filters)
+        if not row:
+            return None
+        if row.get("password_changed_at"):
+            return datetime.fromisoformat(row["password_changed_at"].replace("Z", "+00:00")).timestamp()
+        if self._is_email(identity) and row.get("created_at"):
+            return datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
+        return 0
 
     def find_by_email(self, email):
         return self._to_app_user(self.client.select_one(self.table, email=email))
@@ -39,6 +53,9 @@ class SupabaseUsersRepository:
         if self._is_email(identity):
             return self.find_by_email(identity)
         return self.find_by_id(identity)
+
+    def accept_community_rules(self, user_id, version):
+        return self.client.rpc("accept_community_rules", {"p_user_id": str(user_id), "p_version": version})
 
     def find_basic_by_identity(self, identity):
         if self._is_email(identity):
@@ -224,6 +241,7 @@ class SupabaseUsersRepository:
             "username": user.get("username"),
             "email": user.get("email"),
             "password": user.get("password_hash"),
+            "community_rules_version": user.get("community_rules_version"),
             "profile_picture": user.get("profile_picture", ""),
             "favorites": [],
             "followers": self.list_follower_ids(user_id) if include_social else [],
@@ -245,6 +263,7 @@ class SupabaseUsersRepository:
         return {
             "_id": user["id"],
             "id": user["id"],
+            "community_rules_version": user.get("community_rules_version"),
             "username": user.get("username"),
             "email": user.get("email"),
             "profile_picture": user.get("profile_picture", ""),
@@ -284,17 +303,21 @@ class SupabaseUsersRepository:
         )
 
     def block_user(self, blocker_id, blocked_id):
-        existing_block = self.client.select_one(
-            self.blocks_table,
-            blocker_id=str(blocker_id),
-            blocked_id=str(blocked_id),
-        )
-        if existing_block:
-            return existing_block
-        return self.client.insert_one(self.blocks_table, {
-            "blocker_id": str(blocker_id),
-            "blocked_id": str(blocked_id),
-        })
+        return self.client.upsert_many(self.blocks_table, [{
+            "blocker_id": str(blocker_id), "blocked_id": str(blocked_id),
+        }], on_conflict="blocker_id,blocked_id", ignore_duplicates=True)
+
+    def blocked_pair(self, first, second):
+        if str(first) == str(second):
+            return False
+        return bool(self.client.select_one(self.blocks_table, blocker_id=str(first), blocked_id=str(second))
+                    or self.client.select_one(self.blocks_table, blocker_id=str(second), blocked_id=str(first)))
+
+    def blocked_page(self, uid, after, limit):
+        filters = {"blocked_id_gt": after} if after else {}
+        rows = self.client.select(self.blocks_table, blocker_id=str(uid), order="blocked_id.asc", limit=limit,
+                                  columns="profile:app_users!user_blocks_blocked_id_fkey(id,username)", **filters)
+        return [row["profile"] for row in rows]
 
     def unblock_user(self, blocker_id, blocked_id):
         return self.client.delete(

@@ -3,6 +3,7 @@ from copy import deepcopy
 from flask import current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
+from ...services.catalog_cards import remember_catalog_cards
 from ...services.artist_releases import (
     artist_release_page_from_db,
     artist_release_page_from_spotify,
@@ -14,12 +15,14 @@ from ...services.music_catalog import (
     entity_card,
     get_spotify_app_token,
     is_displayable_card,
+    is_incomplete_entity,
     looks_like_raw_id,
     resolve_music_entity,
 )
 from ...spotify_integration import get_valid_spotify_token
 from ...utils.api import get_int_arg, internal_error, json_error, rate_limit
 from ...utils.cache import MOBILE_CACHE_VERSION, entity_state_cache_key, mobile_entity_public_cache_key
+from ...utils.catalog_market import get_catalog_market
 from ...utils.perf import elapsed_ms, log_perf, now_ms
 from ...utils.session import get_basic_user, get_cache, get_repositories
 
@@ -69,6 +72,7 @@ def _entity_detail(row, entity_type, entity_id):
             "duration_ms": metadata.get("duration_ms") or 0,
             "popularity": metadata.get("popularity", 0),
             "preview_url": metadata.get("preview_url"),
+            **({"playbackAvailable": metadata["playback_available"]} if isinstance(metadata.get("playback_available"), bool) else {}),
             "url": (row or {}).get("spotify_url"),
             "release_date": metadata.get("release_date"),
             "genres": metadata.get("genres", []),
@@ -96,17 +100,25 @@ def _entity_detail(row, entity_type, entity_id):
     }
 
 
-def _build_entity_public_payload(repos, entity_type, entity_id, access_token=None):
-    row = resolve_music_entity(repos, entity_type, entity_id, access_token=access_token)
+def _build_entity_public_payload(repos, entity_type, entity_id, access_token=None, market=None):
+    kwargs = {"market": market} if market else {}
+    row = resolve_music_entity(repos, entity_type, entity_id, access_token=access_token, **kwargs)
+    name = (row or {}).get("name")
+    if not name or name == entity_id or looks_like_raw_id(name):
+        return None, False
+
     if entity_type == "album":
-        row = ensure_album_tracks(repos, row, entity_id, access_token)
+        row = ensure_album_tracks(repos, row, entity_id, access_token, **kwargs)
     detail = _entity_detail(row, entity_type, entity_id)
+    cacheable = not is_incomplete_entity(row, entity_type, entity_id)
+    if entity_type == "album":
+        cacheable = cacheable and len(detail["tracks"]) >= int(detail["total_tracks"])
     detail.update(repos.ratings.summarize_entity(entity_type, entity_id))
     detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
 
     if entity_type == "artist":
         artist_name = detail.get("name")
-        preview = artist_release_preview(repos, entity_id, access_token, per_type=8)
+        preview = artist_release_preview(repos, entity_id, access_token, per_type=8, **kwargs)
         albums = preview["albums"]
         singles = preview["singles"]
         album_count = preview["albumCount"]
@@ -122,7 +134,24 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
             )
             albums = [card for card in (entity_card(album) for album in album_rows) if is_displayable_card(card)]
             album_count = len(albums)
-        return {"artist": detail, "albums": albums, "singles": singles, "albumCount": album_count, "singleCount": single_count, "releaseSource": preview.get("source"), "_albumLimitApplies": used_catalog_fallback}
+        return {"artist": detail, "albums": albums, "singles": singles, "albumCount": album_count, "singleCount": single_count, "releaseSource": preview.get("source"), "_albumLimitApplies": used_catalog_fallback}, cacheable
+    return {entity_type: detail}, cacheable
+
+
+def _fallback_entity_payload(repos, user, entity_type, entity_id):
+    state = _entity_state(repos, user, entity_type, entity_id)
+    count = _comment_count(repos, entity_type, entity_id)
+    if not (state["userRating"] or state["isFavorite"] or isinstance(count, int) and count > 0):
+        return None
+
+    labels = {"song": "Canción del catálogo", "album": "Álbum del catálogo", "artist": "Artista del catálogo"}
+    detail = _entity_detail({"name": labels[entity_type]}, entity_type, entity_id)
+    detail.update(repos.ratings.summarize_entity(entity_type, entity_id))
+    detail.update(state, commentCount=count, catalogUnavailable=True)
+    if entity_type == "song":
+        detail["playbackAvailable"] = False
+    if entity_type == "artist":
+        return {"artist": detail, "albums": [], "singles": [], "albumCount": 0, "singleCount": 0}
     return {entity_type: detail}
 
 
@@ -138,16 +167,24 @@ def mobile_entity(entity_type, entity_id):
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     cache = get_cache()
-    public_cache_key = mobile_entity_public_cache_key(entity_type, entity_id)
+    market = get_catalog_market(default=None)
+    public_cache_key = mobile_entity_public_cache_key(entity_type, entity_id, market)
 
     try:
         public_payload = cache.get(public_cache_key) if cache else None
         public_cache_hit = public_payload is not None
         if public_payload is None:
             identity = get_jwt_identity()
-            access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
-            public_payload = _build_entity_public_payload(repos, entity_type, entity_id, access_token=access_token)
-            if cache:
+            access_token = get_spotify_app_token() if market else (get_valid_spotify_token(identity, repos.users) or get_spotify_app_token())
+            public_payload, cacheable = _build_entity_public_payload(repos, entity_type, entity_id, access_token=access_token, market=market)
+            if public_payload is None:
+                saved = _fallback_entity_payload(repos, user, entity_type, entity_id)
+                if saved is not None:
+                    return jsonify(saved), 200
+                return json_error("No pudimos cargar esta ficha del catálogo. Inténtalo de nuevo.", 503, code="catalog_entity_unavailable")
+            if market and cacheable:
+                remember_catalog_cards(cache, market, entity_type, [public_payload[entity_type]])
+            if cache and cacheable:
                 cache.set(public_cache_key, public_payload, ttl=600)
 
         payload = deepcopy(public_payload)
@@ -183,6 +220,9 @@ def mobile_artist_releases(artist_id):
 
     cache = get_cache()
     cache_key = f"mobile:artist_releases:{MOBILE_CACHE_VERSION}:{artist_id}:{release_type}:{limit}:{offset}"
+    market = get_catalog_market(default=None)
+    if market:
+        cache_key = f"{cache_key}:market:{market}"
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         log_perf("mobile_artist_releases", duration_ms=elapsed_ms(started), cache_hit=True, release_type=release_type)
@@ -190,12 +230,12 @@ def mobile_artist_releases(artist_id):
 
     try:
         identity = get_jwt_identity()
-        access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
+        access_token = get_spotify_app_token() if market else (get_valid_spotify_token(identity, repos.users) or get_spotify_app_token())
         payload = artist_release_page_from_db(repos, artist_id, release_type=release_type, limit=limit, offset=offset)
         if payload["releases"]:
             enqueue_artist_release_refresh(repos, artist_id)
         else:
-            payload = artist_release_page_from_spotify(repos, artist_id, access_token, release_type=release_type, limit=limit, offset=offset)
+            payload = artist_release_page_from_spotify(repos, artist_id, access_token, release_type=release_type, limit=limit, offset=offset, **({"market": market} if market else {}))
             payload["source"] = "spotify_live"
         payload["type"] = release_type
         payload["limit"] = limit

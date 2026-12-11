@@ -2,31 +2,41 @@
 
 import logging
 
-from redis.exceptions import RedisError
+from flask import has_app_context
 from requests import RequestException
 
+from .home_public_data import invalidate_home_public_ranking
 from .monthly_wrapped import wrapped_cache_prefix
-from ..utils.cache import entity_state_cache_key, invalidate_user_home_caches, invalidate_user_profile_caches
-from ..utils.jobs import create_queue, enqueue_job
+from ..spotify_integration import spotify_personal_features_enabled
+from ..utils.cache import (
+    entity_state_cache_key,
+    invalidate_after_write,
+    invalidate_user_home_caches,
+    invalidate_user_profile_caches,
+    invalidate_mobile_entity_public_cache,
+)
+from ..utils.jobs import create_queue, enqueue_job, stable_job_id
 
 logger = logging.getLogger(__name__)
 
 
-def _invalidate_rating_cache(cache, entity_type, entity_id, user_id):
-    if cache:
-        if user_id:
-            cache.delete(entity_state_cache_key(user_id, entity_type, entity_id))
-        cache.delete_prefix("mobile:entity_public:")
-        cache.delete_prefix(f"charts:top_rated:v2:{entity_type}:")
-        cache.delete_prefix("activity:")
-
-
-def _invalidate_profile_caches(cache, user_id):
-    if cache:
-        cache.delete_prefix(wrapped_cache_prefix(user_id))
-        cache.delete_prefix(f"taste_wall:{user_id}:")
-        invalidate_user_home_caches(cache, user_id)
-        invalidate_user_profile_caches(cache, user_id)
+def _invalidate_rating_caches(cache, entity_type, entity_id, user_id):
+    if not cache:
+        return
+    invalidate_after_write(
+        "rating change",
+        # Only this entity's public summary and this viewer's private rating changed.
+        lambda: invalidate_mobile_entity_public_cache(cache, entity_type, entity_id),
+        lambda: cache.delete(entity_state_cache_key(user_id, entity_type, entity_id)),
+        *([lambda: invalidate_home_public_ranking(cache)] if entity_type == "song" else []),
+        # These aggregate views can depend on multiple entities/viewers.
+        lambda: cache.delete_prefix(f"charts:top_rated:v2:{entity_type}:"),
+        lambda: cache.delete_prefix("activity:"),
+        lambda: cache.delete_prefix(wrapped_cache_prefix(user_id)),
+        lambda: cache.delete_prefix(f"taste_wall:{user_id}:"),
+        lambda: invalidate_user_home_caches(cache, user_id),
+        lambda: invalidate_user_profile_caches(cache, user_id),
+    )
 
 
 def _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name=None, image=None, artist=None, action="rate"):
@@ -58,7 +68,7 @@ def _enqueue_taste_profile_recompute(redis_url, user):
             queue,
             "src.jobs.taste_profile.recompute_taste_profile_job",
             user_email,
-            job_id=f"taste-profile:{user_id}",
+            job_id=stable_job_id("taste-profile", user_id),
             ttl=900,
             result_ttl=900,
             failure_ttl=86400,
@@ -72,13 +82,10 @@ def _enqueue_taste_profile_recompute(redis_url, user):
 def refresh_rating_views(repos, cache, redis_url, user, entity_type, entity_id, rating, *, action, name=None, image=None, artist=None):
     user_id = user["_id"]
     _record_rating_signal(repos, user_id, entity_type, entity_id, rating, name, image, artist, action)
-    try:
-        _invalidate_rating_cache(cache, entity_type, entity_id, user_id)
-        _invalidate_profile_caches(cache, user_id)
-    except RedisError:
-        logger.warning("Rating saved; Redis views could not be invalidated", exc_info=True)
+    _invalidate_rating_caches(cache, entity_type, entity_id, user_id)
 
-    _enqueue_taste_profile_recompute(redis_url, user)
+    if not has_app_context() or spotify_personal_features_enabled():
+        _enqueue_taste_profile_recompute(redis_url, user)
     try:
         summary = repos.ratings.summarize_entity(entity_type, entity_id)
     except RequestException:

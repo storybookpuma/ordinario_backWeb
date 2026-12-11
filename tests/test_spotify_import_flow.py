@@ -229,7 +229,7 @@ class ImportStatusTests(unittest.TestCase):
     def test_import_enqueue_attaches_owner_to_job(self):
         from src.blueprints import spotify_data
 
-        with patch.object(spotify_data, "create_queue", return_value=MagicMock()), \
+        with patch.object(spotify_data, "create_queue", return_value=MagicMock()) as create_queue, \
                 patch.object(spotify_data, "enqueue_job", return_value=SimpleNamespace(id="job-1")) as enqueue:
             response = self.client.post(
                 "/spotify/import", headers=self.headers,
@@ -237,6 +237,7 @@ class ImportStatusTests(unittest.TestCase):
                 content_type="multipart/form-data",
             )
         self.assertEqual(response.status_code, 202)
+        create_queue.assert_called_once_with("redis://example", name="spotify-imports")
         self.assertEqual(enqueue.call_args.kwargs["meta"], {"user_id": "user-1"})
         self.assertEqual(enqueue.call_args.args[5], "replace")
         self.assertTrue(enqueue.call_args.args[4].startswith("user-1/"))

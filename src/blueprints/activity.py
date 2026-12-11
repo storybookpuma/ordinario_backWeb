@@ -38,6 +38,28 @@ def _activity_cursor(raw):
     return _activity_timestamp(raw), None, None
 
 
+def _load_activity_blocked_ids(repos, user_id):
+    # Keep both directions as independent embeds so the PostgREST row cap applies
+    # to each one, as it did with two requests. Never cache the block graph.
+    viewer = repos.users.client.select_one(
+        "app_users",
+        id=user_id,
+        columns=(
+            "outgoing:user_blocks!user_blocks_blocker_id_fkey(blocked_id),"
+            "incoming:user_blocks!user_blocks_blocked_id_fkey(blocker_id)"
+        ),
+    )
+    if viewer is None:
+        return None
+    outgoing, incoming = viewer.get("outgoing"), viewer.get("incoming")
+    if not isinstance(outgoing, list) or not isinstance(incoming, list):
+        raise ValueError("Invalid Activity block graph")
+    return sorted({
+        *(str(edge["blocked_id"]) for edge in outgoing if edge.get("blocked_id")),
+        *(str(edge["blocker_id"]) for edge in incoming if edge.get("blocker_id")),
+    })
+
+
 def _load_activity_page(repos, user_ids, blocked, limit, anchor):
     before, before_kind, before_id = anchor
     rows = repos.ratings.client.rpc("activity_feed_page", {
@@ -98,7 +120,10 @@ def activity_feed():
         user_ids = None
         if scope == "personalized":
             user_ids = sorted({user_id, *(str(uid) for uid in (user.get("following") or []) if uid)})
-        blocked = sorted(repos.users.blocked_user_ids(user_id))
+        blocked = _load_activity_blocked_ids(repos, user_id)
+        if blocked is None:
+            # A cached session can outlive the account. Do not serve an assumed empty block graph.
+            return jsonify({"message": "Usuario no encontrado."}), 404
         # Pages are already filtered by SQL when cached. Only requests with identical
         # follow and block sets, limit, and canonical cursor may share the payload.
         digest = hashlib.sha256(json.dumps([user_ids, blocked, limit, anchor]).encode()).hexdigest()

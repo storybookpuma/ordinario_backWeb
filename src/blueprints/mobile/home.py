@@ -1,12 +1,16 @@
 import hashlib
+import time
+from math import ceil
 from collections import Counter
+from copy import deepcopy
 from datetime import date, datetime, timezone
 
-from flask import current_app, jsonify
+from flask import current_app, has_app_context, jsonify
 from flask_jwt_extended import get_jwt_identity, jwt_required
+from redis.exceptions import RedisError
 
 from ...services.artist_releases import recent_cached_artist_releases
-from ...services.community_ranking import build_community_ranking
+from ...services.home_public_data import get_home_public_inputs
 from ...services.music_catalog import (
     entity_card,
     get_spotify_app_token,
@@ -14,10 +18,16 @@ from ...services.music_catalog import (
     is_incomplete_entity,
     resolve_music_entity,
 )
-from ...services.spotify_home import fetch_spotify_home
-from ...spotify_integration import get_valid_spotify_token
+from ...services.regional_discovery import (
+    EDITORIAL_ARTISTS,
+    SPOTIFY_HOME_BACKOFF_KEY,
+    read_regional_discovery,
+)
+from ...services.spotify_home import fetch_spotify_home, release_artists
+from ...spotify_integration import get_valid_spotify_token, spotify_personal_features_enabled
 from ...utils.api import internal_error, rate_limit
 from ...utils.cache import mobile_home_cache_key
+from ...utils.catalog_market import get_catalog_market
 from ...utils.perf import elapsed_ms, log_perf, now_ms
 from ...utils.session import get_cache, get_repositories, get_session_user
 
@@ -42,7 +52,7 @@ def _resolve_rows_for_home(repos, entity_type, rows, access_token=None, max_reso
                 entity_type,
                 row.get("spotify_id"),
                 access_token=access_token,
-                existing=row,
+                existing=deepcopy(row),
                 timeout=2,
             )
             remaining_resolves -= 1
@@ -223,14 +233,17 @@ def _cards_from_signals(repos, signals):
 def _build_personal_home_overlay(repos, user, seed):
     user_id = str(user["_id"])
     overlay = {"albums": [], "artists": [], "recentlyListened": [], "moreAlbums": [], "moreArtists": []}
-    try:
-        profile = repos.taste_profiles.get_for_user(user_id) or {}
-    except Exception:
-        current_app.logger.debug("Home taste profile overlay failed", exc_info=True)
-        profile = {}
+    personal_enabled = not has_app_context() or spotify_personal_features_enabled()
+    profile = {}
+    if personal_enabled:
+        try:
+            profile = repos.taste_profiles.get_for_user(user_id) or {}
+        except Exception:
+            current_app.logger.debug("Home taste profile overlay failed", exc_info=True)
 
     try:
-        signals = repos.music_signals.list_for_user(user_id, limit=350)
+        filters = {} if personal_enabled else {"source": "songbox"}
+        signals = repos.music_signals.list_for_user(user_id, limit=350, **filters)
     except Exception:
         current_app.logger.debug("Home music signal overlay failed", exc_info=True)
         signals = []
@@ -327,18 +340,15 @@ def _blend_fresh_home_payload(live, fallback, listening_artists=(), cached_relea
     }
 
 
-def build_db_home(repos, user, seed=None, personal_overlay=None, access_token=None):
+def build_db_home(repos, user, seed=None, personal_overlay=None, access_token=None, *, public_inputs):
     """Build home feed exclusively from database (read model fallback)."""
     seed = _home_seed(user["_id"]) if seed is None else seed
     personal_overlay = personal_overlay or _build_personal_home_overlay(repos, user, seed)
-    albums = _resolve_rows_for_home(repos, "album", repos.music_entities.recent_by_type("album", limit=80), access_token=access_token, max_resolve=4)
-    artists = _resolve_rows_for_home(repos, "artist", repos.music_entities.recent_by_type("artist", limit=80), access_token=access_token, max_resolve=4)
+    albums = _resolve_rows_for_home(repos, "album", public_inputs["album"], access_token=access_token, max_resolve=4)
+    artists = _resolve_rows_for_home(repos, "artist", public_inputs["artist"], access_token=access_token, max_resolve=4)
+    top_rated = public_inputs["ranking"]
     ranking_status = {}
-    try:
-        top_rated = build_community_ranking(repos, "song", 10, include_unlabeled=False)
-    except Exception:
-        current_app.logger.warning("Home could not load community rankings", exc_info=True)
-        top_rated = []
+    if public_inputs["ranking_unavailable"]:
         ranking_status["topRatedUnavailable"] = True
 
     following_ids = user.get("following", [])
@@ -387,14 +397,64 @@ def build_db_home(repos, user, seed=None, personal_overlay=None, access_token=No
     }
 
 
+def _shared_app_home(cache, fetch, *, market):
+    if not cache:
+        return fetch()
+    key = f"mobile:home:spotify-app:v3:{market}"
+    cooldown_key = SPOTIFY_HOME_BACKOFF_KEY
+    release = None
+    try:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        acquire = getattr(cache, "acquire_build_lock", None)
+        if acquire:
+            release = acquire(key, wait_seconds=0.25, lease_seconds=15)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            if release is None:
+                return {"releaseStatus": "unavailable"}
+        if cache.get(cooldown_key):
+            return {"releaseStatus": "unavailable"}
+        data = fetch()
+        status = data.get("releaseStatus")
+        try:
+            if data.get("_retryAfter"):
+                cache.set(cooldown_key, True, ttl=data["_retryAfter"])
+            if status or data.get("albums"):
+                cache.set(key, data, ttl=120 if status == "available" else 15)
+        except RedisError:
+            current_app.logger.debug("Could not cache public Home releases", exc_info=True)
+        return data
+    except RedisError:
+        return fetch()
+    finally:
+        if release:
+            release()
+
+
 def build_mobile_home(repos, user, identity):
+    market = get_catalog_market()
     user_token = get_valid_spotify_token(identity, repos.users)
-    token = user_token or get_spotify_app_token()
-    live = fetch_spotify_home(token, signed_in=bool(user_token))
+    cache = get_cache()
+    if not user_token and read_regional_discovery(cache, market):
+        releases = {"releaseStatus": "available"}
+    else:
+        releases = _shared_app_home(
+            cache, lambda: fetch_spotify_home(get_spotify_app_token(), signed_in=False, market=market), market=market,
+        )
+    listening = fetch_spotify_home(user_token, signed_in=True, include_releases=False) if user_token else {}
+    live = {**releases, **listening}
     has_live_data = bool(live.get("albums") or live.get("artists") or "recentlyListened" in live)
     seed = _home_seed(user["_id"])
     personal = _build_personal_home_overlay(repos, user, seed)
-    fallback = build_db_home(repos, user, seed=seed, personal_overlay=personal, access_token=None if has_live_data else token)
+    public_inputs, public_age = get_home_public_inputs(repos, get_cache())
+    fallback = build_db_home(
+        repos, user, seed=seed, personal_overlay=personal,
+        access_token=user_token if not has_live_data else None, public_inputs=public_inputs,
+    )
+    fallback["_catalogMarket"] = market
     fallback["pendingRatings"] = _rating_suggestions(
         repos, user["_id"], live.get("recentlyListened", personal["ratingPlays"]), personal["ratingCandidates"], personal["recentlyListened"],
     )
@@ -404,12 +464,65 @@ def build_mobile_home(repos, user, identity):
     # Avoid retrying the whole feed on every request, but refresh a transient
     # ranking failure much sooner than a healthy feed.
     ranking_unavailable = fallback.get("topRatedUnavailable", False)
-    if has_live_data:
-        return _blend_fresh_home_payload(live, fallback, listening_artists, cached_releases), (15 if ranking_unavailable else 300)
-    if cached_releases:
-        releases = _ordered_releases([*cached_releases, *fallback["albums"], *fallback["moreAlbums"]], listening_artists)
-        fallback["albums"], fallback["moreAlbums"] = releases[:20], releases[20:40]
-    return fallback, (15 if ranking_unavailable else 180)
+    # Do not extend the lifetime of a shared snapshot when embedding it.
+    ttl = 15 if ranking_unavailable else max(1, (300 if has_live_data else 180) - ceil(public_age))
+    if user_token:
+        if has_live_data:
+            result = _blend_fresh_home_payload(live, fallback, listening_artists, cached_releases)
+        elif cached_releases:
+            ordered = _ordered_releases([*cached_releases, *fallback["albums"], *fallback["moreAlbums"]], listening_artists)
+            result = {**fallback, "albums": ordered[:20], "moreAlbums": ordered[20:40]}
+        else:
+            result = fallback
+        return result, ttl
+
+    market_albums = _ordered_releases(releases.get("albums") or [], [])
+    artists = release_artists(releases.get("albums") or [], public_inputs["artist"])
+    status = releases.get("releaseStatus", "unavailable")
+    result = {
+        **fallback,
+        "albums": market_albums[:15],
+        "artists": artists,
+        "moreAlbums": _additional_cards(market_albums[:15], [*market_albums[15:], *fallback["albums"], *fallback["moreAlbums"]]),
+        "moreArtists": _additional_cards(artists, [*fallback["artists"], *fallback["moreArtists"]]),
+        "artistSource": "market_releases",
+        "releaseStatus": status,
+        "degraded": status != "available",
+        "source": "spotify_market_discovery" if market_albums or artists else fallback["source"],
+    }
+    return result, min(ttl, 120 if status == "available" else 15)
+
+
+def _apply_regional_discovery(payload, editorial, market, *, today=None):
+    if not editorial or not editorial.get("artists"):
+        if market not in EDITORIAL_ARTISTS:
+            return payload
+        return {
+            **payload,
+            "albums": [],
+            "artists": [],
+            "albumSource": "editorial_unavailable",
+            "releaseStatus": "unavailable",
+            "moreAlbums": _additional_cards([], [*payload["albums"], *payload["moreAlbums"]]),
+            "moreArtists": _additional_cards([], [*payload["artists"], *payload["moreArtists"]]),
+        }
+    if today is None:
+        today = datetime.now(timezone.utc).date()
+    daily_seed = today.toordinal()
+    recent = editorial.get("recent") or []
+    regional_albums = editorial.get("albums") or []
+    featured = (recent or _rotate_cards(regional_albums, daily_seed))[:5]
+    artists = _rotate_cards(editorial["artists"], daily_seed)[:12]
+    return {
+        **payload,
+        "albums": featured,
+        "artists": artists,
+        "albumSource": "editorial_releases" if recent else "editorial_catalog",
+        "releaseStatus": "available",
+        "artistSource": "editorial",
+        "moreAlbums": _additional_cards(featured, [*regional_albums, *payload["albums"], *payload["moreAlbums"]]),
+        "moreArtists": _additional_cards(artists, [*payload["artists"], *payload["moreArtists"]]),
+    }
 
 
 @jwt_required()
@@ -421,19 +534,72 @@ def mobile_home():
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
     cache = get_cache()
-    cache_key = mobile_home_cache_key(user["_id"])
-    cached = cache.get(cache_key) if cache else None
+    market = get_catalog_market()
+    cache_key = mobile_home_cache_key(user["_id"], market)
+    release = None
+    cache_read_ok = bool(cache)
+    cache_write_ok = bool(cache)
+
+    def cache_read():
+        nonlocal cache_read_ok, cache_write_ok
+        if not cache_read_ok:
+            return None
+        try:
+            cached = cache.get(cache_key)
+            return cached if isinstance(cached, dict) and cached.get("_catalogMarket") == market else None
+        except RedisError:
+            cache_read_ok = cache_write_ok = False
+            current_app.logger.warning("Home payload cache temporarily unavailable", exc_info=True)
+            return None
+
+    def home_response(payload):
+        if payload.get("artistSource") == "market_releases":
+            payload = _apply_regional_discovery(payload, read_regional_discovery(cache, market), market)
+        return jsonify({key: value for key, value in payload.items() if key != "_catalogMarket"}), 200
+
+    def hit(payload, *, coalesced=False):
+        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=True,
+                 coalesced=coalesced, source=payload.get("source"))
+        return home_response(payload)
+
+    cached = cache_read()
     if cached is not None:
-        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=True, source=cached.get("source"))
-        return jsonify(cached), 200
+        return hit(cached)
 
     try:
+        acquire = getattr(cache, "acquire_build_lock", None) if cache_read_ok else None
+        if acquire:
+            try:
+                deadline = time.monotonic() + 0.45
+                while True:
+                    release = acquire(cache_key, wait_seconds=0, lease_seconds=35)
+                    cached = cache_read()
+                    if cached is not None:
+                        return hit(cached, coalesced=True)
+                    remaining = deadline - time.monotonic()
+                    if release is not None or remaining <= 0 or not cache_read_ok:
+                        break
+                    # Readers can return as soon as the winning response is
+                    # cached, without serially acquiring and dropping the lock.
+                    time.sleep(min(0.025, remaining))
+                cache_write_ok = cache_write_ok and release is not None
+            except RedisError:
+                cache_read_ok = cache_write_ok = False
+                current_app.logger.warning("Home cache coalescing temporarily unavailable", exc_info=True)
+
         payload, ttl = build_mobile_home(repos, user, get_jwt_identity())
 
-        if cache:
-            cache.set(cache_key, payload, ttl=ttl)
-        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=False, source=payload.get("source"), ttl=ttl)
-        return jsonify(payload), 200
+        if cache_write_ok:
+            try:
+                cache.set(cache_key, {**payload, "_catalogMarket": market}, ttl=ttl)
+            except RedisError:
+                current_app.logger.warning("Home response could not be cached", exc_info=True)
+        log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=False,
+                 coalesce_timeout=bool(acquire and release is None), source=payload.get("source"), ttl=ttl)
+        return home_response(payload)
     except Exception:
         current_app.logger.exception("Error building mobile home")
         return internal_error("Error al cargar Home.")
+    finally:
+        if release is not None:
+            release()

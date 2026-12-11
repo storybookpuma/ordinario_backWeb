@@ -16,12 +16,15 @@ import secrets
 
 load_dotenv()
 
-from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri, get_valid_spotify_token
+from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri, get_valid_spotify_token, spotify_personal_features_enabled
 from .repositories.factory import create_repositories
 from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit
 from .utils.perf import now_ms, elapsed_ms, log_perf
 from .utils.cache import create_cache, invalidate_spotify_view_caches, invalidate_user_session_caches
-from .utils.session import get_session_user
+from .utils.session import get_session_user, profile_hidden
+from .spotify_integration import parse_personal_features
+from .utils.catalog_market import get_catalog_market
+from .services.catalog_cards import enrich_saved_favorites
 from .services.community_ranking import build_community_ranking
 from .services.profile_counts import build_profile_counts
 from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
@@ -68,7 +71,8 @@ def build_frontend_redirect_url(return_url, params):
 
 
 def create_session_token(user_id):
-    return create_access_token(identity=str(user_id), expires_delta=timedelta(days=7))
+    return create_access_token(identity=str(user_id), expires_delta=timedelta(days=7),
+                               additional_claims={"issued_at_precise": g.get("auth_started_at", datetime.now(timezone.utc).timestamp())})
 
 
 def validate_password_strength(password):
@@ -139,10 +143,23 @@ def check_if_token_revoked(jwt_header, jwt_payload):
         if current_app.config["IS_PRODUCTION"]:
             raise RuntimeError("JWT revocation store is unavailable")
         return False
-    return cache.get(f"jwt:blocklist:{jti}") is not None
+    if cache.get(f"jwt:blocklist:{jti}") is not None:
+        return True
+    # On a cold cache, validate the subject against the account store as well.
+    identity = jwt_payload["sub"]
+    key = f"session_subject:{identity}"
+    since = cache.get(key)
+    if since is None:
+        store = repositories.users
+        since = store.session_subject_since(identity) if hasattr(type(store), "session_subject_since") else 0
+        if since is None:
+            return True
+        cache.set(key, since, ttl=60)
+    return jwt_payload.get("issued_at_precise", jwt_payload.get("iat", 0)) < since
 
 
 def assign_request_id():
+    g.auth_started_at = datetime.now(timezone.utc).timestamp()
     g.request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     g.request_started_at = now_ms()
     g.supabase_calls = 0
@@ -150,6 +167,9 @@ def assign_request_id():
 
 
 def add_request_id_header(response):
+    if request.path.startswith("/public_profile/") or request.path == "/profile_details":
+        response.vary.add("Authorization")
+        response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Request-ID"] = getattr(g, "request_id", "")
     duration = elapsed_ms(getattr(g, "request_started_at", now_ms()))
     if getattr(g, "supabase_calls", 0):
@@ -207,7 +227,7 @@ def invalidate_user_cache(email=None, user_id=None):
 
 
 # Registrar blueprints
-from .blueprints import activity, billing, comments, favorites, mobile, notifications, ratings, reviews, search, social, spotify_data, spotify_link, videos
+from .blueprints import community_rules, moderation, account_deletion, password_recovery, activity, billing, comments, favorites, mobile, notifications, profile_journal, ratings, reviews, search, social, spotify_data, spotify_link, videos
 
 
 
@@ -686,6 +706,8 @@ def get_profile_details():
         return jsonify({"message": "Se requiere profile_id"}), 400
 
     try:
+        if profile_hidden(repositories, profile_id):
+            return jsonify({"message": "Perfil no disponible."}), 404
         cache_key = f"profile_details:{profile_id}"
         cached = current_app.extensions["cache"].get(cache_key)
         if cached is not None:
@@ -707,6 +729,7 @@ def get_profile_details():
 
 
 @core.route('/public_profile/<username>', methods=['GET'])
+@jwt_required(optional=True)
 @rate_limit(60)
 def public_profile(username):
     username = (username or '').strip()
@@ -715,12 +738,14 @@ def public_profile(username):
 
     try:
         user = users_repository.find_by_username(username, include_social=False)
-        if not user:
+        if not user or profile_hidden(repositories, user["_id"]):
             return jsonify({"message": "Perfil no encontrado"}), 404
 
         favorites = get_user_favorites(user)
         profile_data = serialize_public_profile(user)
-        profile_data["favorites"] = favorites[:24]
+        profile_data["favorites"] = enrich_saved_favorites(
+            favorites[:24], repositories, current_app.extensions["cache"], get_catalog_market(),
+        )
         profile_data["counts"] = build_profile_counts(repositories, user["_id"])
         return jsonify(profile_data), 200
     except Exception:
@@ -739,7 +764,7 @@ def profile_compatibility():
     try:
         current_user = users_repository.find_by_identity(get_jwt_identity())
         target_user = users_repository.find_by_id(profile_id)
-        if not current_user or not target_user:
+        if not current_user or not target_user or profile_hidden(repositories, profile_id):
             return jsonify({"message": "Perfil no encontrado"}), 404
 
         current_favorites = get_user_favorites(current_user)
@@ -914,14 +939,17 @@ def top_rated_charts():
     cache = current_app.extensions["cache"]
     cache_key = f"charts:top_rated:v2:{entity_type}:{limit}"
     try:
-        cached = cache.get(cache_key)
-        if cached is not None:
-            return jsonify({"entityType": entity_type, "items": cached}), 200
-
-        ranking = build_community_ranking(repositories, entity_type, limit)
-        # Keep the existing chart item contract; Home includes entityType.
-        results = [{key: value for key, value in item.items() if key != "entityType"} for item in ranking]
-        cache.set(cache_key, results, ttl=600)
+        results = cache.get(cache_key)
+        if results is None:
+            ranking = build_community_ranking(repositories, entity_type, limit)
+            results = [{key: value for key, value in item.items() if key != "entityType"} for item in ranking]
+            cache.set(cache_key, results, ttl=600)
+        if not spotify_personal_features_enabled():
+            cards = enrich_saved_favorites(
+                [{**item, "entityType": entity_type} for item in results],
+                repositories, cache, get_catalog_market(),
+            )
+            results = [{key: value for key, value in card.items() if key != "entityType"} for card in cards]
         return jsonify({"entityType": entity_type, "items": results}), 200
 
     except Exception:
@@ -1063,6 +1091,22 @@ def user_badges():
         return internal_error("Error al obtener tus badges.")
 
 
+_SPOTIFY_PERSONAL_ENDPOINTS = frozenset({
+    "core.auth_spotify", "core.spotify_callback", "core.exchange_spotify_auth_code",
+    "core.spotify_currently_playing", "mobile.mobile_premium_insights",
+})
+
+
+def _gate_spotify_personal_routes():
+    endpoint = request.endpoint or ""
+    if (endpoint in _SPOTIFY_PERSONAL_ENDPOINTS or
+            endpoint.startswith(("spotify_data.", "spotify_link."))):
+        if not spotify_personal_features_enabled():
+            return json_error("Las funciones personales de Spotify no están disponibles.", 403,
+                              code="spotify_personal_features_disabled")
+    return None
+
+
 def create_app(config=None, *, repos=None, cache=None):
     """Create a Flask instance with its own configuration, repositories and cache."""
     from .config import Config
@@ -1071,6 +1115,11 @@ def create_app(config=None, *, repos=None, cache=None):
     application.config.from_object(Config)
     if config is not None:
         application.config.update(config)
+
+    personal_default = os.getenv("SPOTIFY_PERSONAL_FEATURES", not application.config["IS_PRODUCTION"])
+    application.config["SPOTIFY_PERSONAL_FEATURES"] = parse_personal_features(
+        application.config.get("SPOTIFY_PERSONAL_FEATURES", personal_default)
+    )
 
     logging.basicConfig(level=logging.INFO)
     if not application.testing and os.getenv("SENTRY_DSN") and sentry_sdk and FlaskIntegration:
@@ -1097,6 +1146,7 @@ def create_app(config=None, *, repos=None, cache=None):
         raise RuntimeError("CORS_ORIGINS is required in production but was not provided.")
 
     application.before_request(assign_request_id)
+    application.before_request(_gate_spotify_personal_routes)
     application.after_request(add_request_id_header)
     application.register_error_handler(ValidationError, handle_validation_error)
     application.register_error_handler(404, handle_not_found)
@@ -1104,10 +1154,12 @@ def create_app(config=None, *, repos=None, cache=None):
     application.register_error_handler(500, handle_unexpected_error)
 
     for blueprint in (
-        activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
-        ratings.bp, reviews.bp, search.bp, social.bp, spotify_data.bp, spotify_link.bp, videos.bp, core,
+        community_rules.bp, moderation.bp, account_deletion.bp, password_recovery.bp, activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
+        profile_journal.bp, ratings.bp, reviews.bp, search.bp, social.bp, spotify_data.bp, spotify_link.bp, videos.bp, core,
     ):
         application.register_blueprint(blueprint)
+    from .services.regional_discovery import refresh_regional_discovery_command
+    application.cli.add_command(refresh_regional_discovery_command)
     return application
 
 

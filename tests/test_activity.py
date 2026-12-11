@@ -25,7 +25,7 @@ class ActivityTests(unittest.TestCase):
         app_module = importlib.import_module("src.app")
         self.repos = MagicMock()
         self.repos.users.find_session_by_identity.side_effect = lambda user_id: {"_id": user_id, "following": ["friend"]}
-        self.repos.users.blocked_user_ids.return_value = set()
+        self.repos.users.client.select_one.return_value = {"outgoing": [], "incoming": []}
         self.app = app_module.create_app({"TESTING": True}, repos=self.repos, cache=TimedCache())
         with self.app.app_context():
             self.viewer = {"Authorization": f"Bearer {app_module.create_session_token('viewer')}"}
@@ -36,7 +36,12 @@ class ActivityTests(unittest.TestCase):
         self.repos.ratings.client.rpc.side_effect = lambda name, params: [
             row for row in rows if row["user_id"] not in params["p_excluded_user_ids"]
         ][:params["p_limit"]]
-        self.repos.users.blocked_user_ids.side_effect = [{"profile-1"}, set(), {"profile-1"}, {"profile-1", "profile-2"}]
+        out = {"outgoing": [{"blocked_id": "profile-1"}], "incoming": []}
+        empty = {"outgoing": [], "incoming": []}
+        both = {"outgoing": out["outgoing"], "incoming": [
+            {"blocker_id": "profile-1"}, {"blocker_id": "profile-2"},
+        ]}
+        self.repos.users.client.select_one.side_effect = [out, empty, out, both]
         client = self.app.test_client()
 
         self.assertEqual(client.get("/activity").status_code, 401)
@@ -54,10 +59,42 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(updated["activities"][0]["activityId"], f"favorite:{C}")
         self.assertFalse(updated["hasMore"])
         self.assertEqual(self.repos.ratings.client.rpc.call_count, 3)
+        self.assertEqual(self.repos.users.client.select_one.call_count, 4)
+        self.repos.users.client.select_one.assert_called_with(
+            "app_users", id="viewer",
+            columns="outgoing:user_blocks!user_blocks_blocker_id_fkey(blocked_id),"
+                    "incoming:user_blocks!user_blocks_blocked_id_fkey(blocker_id)",
+        )
+        self.assertEqual(self.repos.ratings.client.rpc.call_args.args[1]["p_excluded_user_ids"],
+                         ["profile-1", "profile-2"])
         self.assertEqual(self.repos.ratings.client.rpc.call_args_list[0].args, ("activity_feed_page", {
             "p_user_ids": None, "p_excluded_user_ids": ["profile-1"], "p_limit": 2,
             "p_before": None, "p_before_kind": None, "p_before_id": None,
         }))
+
+    def test_malformed_block_graph_does_not_reuse_a_cached_page(self):
+        self.repos.ratings.client.rpc.return_value = [event("profile-1", "comment", 3, A)]
+        self.repos.users.client.select_one.side_effect = [
+            {"outgoing": [], "incoming": []}, {"outgoing": []},
+        ]
+        client = self.app.test_client()
+        self.assertEqual(client.get("/activity", headers=self.viewer).status_code, 200)
+        rejected = client.get("/activity", headers=self.viewer)
+        self.assertEqual(rejected.status_code, 500)
+        self.assertNotIn("activities", rejected.json)
+        self.repos.ratings.client.rpc.assert_called_once()
+
+    def test_deleted_viewer_cannot_reuse_a_warm_global_page(self):
+        self.repos.ratings.client.rpc.return_value = []
+        self.repos.users.client.select_one.side_effect = [
+            {"outgoing": [], "incoming": []}, None,
+        ]
+        client = self.app.test_client()
+        self.assertEqual(client.get("/activity", headers=self.viewer).status_code, 200)
+        absent = client.get("/activity", headers=self.viewer)
+        self.assertEqual(absent.status_code, 404)
+        self.assertNotIn("activities", absent.json)
+        self.repos.ratings.client.rpc.assert_called_once()
 
     def test_legacy_cursor_and_personalized_scope(self):
         self.repos.ratings.client.rpc.return_value = []

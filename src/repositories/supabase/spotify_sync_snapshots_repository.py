@@ -22,6 +22,16 @@ class SupabaseSpotifySyncSnapshotsRepository:
             "finished_at": datetime.now(timezone.utc).isoformat(),
         })
 
+    def record_incomplete(self, snapshot_id, status, items_processed, error_codes):
+        if status not in ("partial", "failed"):
+            raise ValueError("Invalid incomplete sync status")
+        return self.client.update(self.table, {"id": str(snapshot_id)}, {
+            "status": status,
+            "items_processed": items_processed,
+            "error_message": error_codes,
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+        })
+
     def fail(self, snapshot_id, error_message):
         return self.client.update(self.table, {"id": str(snapshot_id)}, {
             "status": "failed",

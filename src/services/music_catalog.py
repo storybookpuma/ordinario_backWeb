@@ -1,18 +1,32 @@
 import os
+from threading import Lock
 
 import spotipy
 from flask import current_app
+from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyClientCredentials
 
 
+_app_credentials_lock = Lock()
+_app_credentials = None
+_app_credentials_pair = None
+
+
 def get_spotify_app_token():
+    global _app_credentials, _app_credentials_pair
     client_id = os.getenv("SPOTIFY_CLIENT_ID")
     client_secret = os.getenv("SPOTIFY_CLIENT_SECRET")
     if not client_id or not client_secret:
         return None
     try:
-        manager = SpotifyClientCredentials(client_id=client_id, client_secret=client_secret)
-        return manager.get_access_token(as_dict=False)
+        with _app_credentials_lock:
+            pair = (client_id, client_secret)
+            if _app_credentials is None or _app_credentials_pair != pair:
+                _app_credentials = SpotifyClientCredentials(
+                    client_id=client_id, client_secret=client_secret, requests_timeout=3, cache_handler=MemoryCacheHandler(),
+                )
+                _app_credentials_pair = pair
+            return _app_credentials.get_access_token(as_dict=False)
     except Exception:
         current_app.logger.exception("Could not get Spotify app token")
         return None
@@ -98,7 +112,14 @@ def _spotify_album_tracks(sp, album):
     return tracks
 
 
-def _upsert_resolved_entity(repos, entity_type, entity_id, name, image=None, artist=None, album=None, spotify_url=None, metadata=None):
+def _resolved_entity(repos, entity_type, entity_id, name, image=None, artist=None, album=None,
+                     spotify_url=None, metadata=None, *, persist=False):
+    if not persist:
+        return {
+            "entity_type": entity_type, "spotify_id": entity_id, "name": name or entity_id,
+            "image": image, "artist": artist, "album": album,
+            "spotify_url": spotify_url, "metadata": metadata or {},
+        }
     return repos.music_entities.upsert(
         entity_type,
         entity_id,
@@ -111,8 +132,22 @@ def _upsert_resolved_entity(repos, entity_type, entity_id, name, image=None, art
     )
 
 
-def resolve_music_entity(repos, entity_type, entity_id, access_token=None, existing=None, timeout=3):
-    """Return a complete music entity row when possible, persisting Spotify metadata.
+def _read_market_entity(fetch, entity_id, market):
+    if not market:
+        return fetch(entity_id)
+    try:
+        return fetch(entity_id, market=market)
+    except spotipy.exceptions.SpotifyException as error:
+        if error.http_status != 404:
+            raise
+        # A title outside this market can still supply metadata for existing reviews.
+        row = dict(fetch(entity_id))
+        row["is_playable"] = False
+        return row
+
+
+def resolve_music_entity(repos, entity_type, entity_id, access_token=None, existing=None, timeout=3, *, persist=False, market=None):
+    """Return a complete music entity row when possible, without persisting provider reads by default.
     This is intentionally lazy: only incomplete rows trigger Spotify lookups.
     """
     row = existing if existing is not None else repos.music_entities.find(entity_type, entity_id)
@@ -122,11 +157,11 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
         return row
 
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout)
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout, retries=0, status_retries=0)
         metadata = (row or {}).get("metadata") or {}
 
         if entity_type == "song":
-            track = sp.track(entity_id)
+            track = _read_market_entity(sp.track, entity_id, market)
             album = track.get("album") or {}
             artists = track.get("artists") or []
             artist_names = [artist.get("name") for artist in artists if artist.get("name")]
@@ -136,11 +171,15 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 "durationMs": track.get("duration_ms"),
                 "popularity": track.get("popularity"),
                 "preview_url": track.get("preview_url"),
+                "playback_available": (
+                    track.get("is_playable") if isinstance(track.get("is_playable"), bool)
+                    else False if (track.get("restrictions") or {}).get("reason") == "market" else None
+                ),
                 "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
                 "album_id": album.get("id"),
                 "release_date": album.get("release_date"),
             })
-            return _upsert_resolved_entity(
+            return _resolved_entity(
                 repos,
                 entity_type,
                 entity_id,
@@ -150,9 +189,10 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 album=album.get("name"),
                 spotify_url=(track.get("external_urls") or {}).get("spotify"),
                 metadata=metadata,
+                persist=persist,
             )
         elif entity_type == "album":
-            album = sp.album(entity_id)
+            album = _read_market_entity(sp.album, entity_id, market)
             artists = album.get("artists") or []
             artist_names = [artist.get("name") for artist in artists if artist.get("name")]
             tracks = _spotify_album_tracks(sp, album)
@@ -165,7 +205,7 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
                 "tracks": tracks,
             })
-            return _upsert_resolved_entity(
+            return _resolved_entity(
                 repos,
                 entity_type,
                 entity_id,
@@ -174,6 +214,7 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 artist=", ".join(artist_names),
                 spotify_url=(album.get("external_urls") or {}).get("spotify"),
                 metadata=metadata,
+                persist=persist,
             )
         elif entity_type == "artist":
             artist = sp.artist(entity_id)
@@ -183,7 +224,7 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 "followers": (artist.get("followers") or {}).get("total"),
                 "genres": artist.get("genres", []),
             })
-            return _upsert_resolved_entity(
+            return _resolved_entity(
                 repos,
                 entity_type,
                 entity_id,
@@ -191,13 +232,14 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 image=spotify_image(artist.get("images")),
                 spotify_url=(artist.get("external_urls") or {}).get("spotify"),
                 metadata=metadata,
+                persist=persist,
             )
     except Exception:
         current_app.logger.debug("Entity resolution failed for %s:%s", entity_type, entity_id, exc_info=True)
     return row
 
 
-def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
+def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6, *, persist=False, market=None):
     metadata = (row or {}).get("metadata") or {}
     total_tracks = metadata.get("total_tracks") or metadata.get("totalTracks") or 0
     tracks = metadata.get("tracks") or []
@@ -206,8 +248,8 @@ def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
     if not access_token:
         return row
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout)
-        album = sp.album(entity_id)
+        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout, retries=0, status_retries=0)
+        album = _read_market_entity(sp.album, entity_id, market)
         artists = album.get("artists") or []
         artist_names = [artist.get("name") for artist in artists if artist.get("name")]
         metadata.update({
@@ -219,7 +261,7 @@ def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
             "artist_ids": [artist.get("id") for artist in artists if artist.get("id")],
             "tracks": _spotify_album_tracks(sp, album),
         })
-        return _upsert_resolved_entity(
+        return _resolved_entity(
             repos,
             "album",
             entity_id,
@@ -228,6 +270,7 @@ def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6):
             artist=", ".join(artist_names),
             spotify_url=(album.get("external_urls") or {}).get("spotify"),
             metadata=metadata,
+            persist=persist,
         )
     except Exception:
         current_app.logger.debug("Album track enrichment failed for %s", entity_id, exc_info=True)

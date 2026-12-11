@@ -51,6 +51,9 @@ class FakeSpotifyImportBatchesRepository:
 
 
 class FakeUsersRepository:
+    def blocked_pair(self, first, second):
+        return False
+
     def __init__(self):
         self.users = {
             "me@example.com": {

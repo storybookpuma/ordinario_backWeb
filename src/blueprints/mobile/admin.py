@@ -4,9 +4,10 @@ import os
 from flask import current_app, jsonify, request
 
 from ...services.music_catalog import get_spotify_app_token, is_incomplete_entity, resolve_music_entity
+from ...spotify_integration import spotify_personal_features_enabled
 from ...utils.api import internal_error, json_error, rate_limit
-from ...utils.cache import mobile_entity_public_cache_key, mobile_home_cache_key
-from ...utils.jobs import create_queue, enqueue_job
+from ...utils.cache import invalidate_mobile_entity_public_cache, mobile_home_cache_key
+from ...utils.jobs import create_queue, enqueue_job, stable_job_id
 from .home import build_mobile_home
 from ...utils.session import get_cache, get_repositories
 
@@ -30,6 +31,9 @@ def _candidate_incomplete_rows(repos, scan_limit):
 def mobile_backfill_entities():
     if not _backfill_authorized():
         return jsonify({"message": "No autorizado."}), 403
+
+    if not spotify_personal_features_enabled():
+        return json_error("La escritura permanente del catálogo está deshabilitada.", 503, code="catalog_backfill_disabled")
 
     repos = get_repositories()
     cache = get_cache()
@@ -61,13 +65,14 @@ def mobile_backfill_entities():
                 access_token=access_token,
                 existing=row,
                 timeout=4,
+                persist=True,
             )
             after_incomplete = is_incomplete_entity(updated, entity_type, entity_id)
             if before_incomplete and not after_incomplete:
                 resolved += 1
                 resolved_entities.append({"entityType": entity_type, "entityId": entity_id})
                 if cache:
-                    cache.delete(mobile_entity_public_cache_key(entity_type, entity_id))
+                    invalidate_mobile_entity_public_cache(cache, entity_type, entity_id)
             else:
                 failed += 1
 
@@ -89,6 +94,9 @@ def mobile_refresh_artist_releases():
     if not _backfill_authorized():
         return jsonify({"message": "No autorizado."}), 403
 
+    if not spotify_personal_features_enabled():
+        return json_error("La escritura permanente del catálogo está deshabilitada.", 503, code="catalog_backfill_disabled")
+
     body = request.get_json(silent=True) or {}
     artist_id = str(body.get("artistId") or body.get("artist_id") or "").strip()
     force = bool(body.get("force"))
@@ -102,8 +110,8 @@ def mobile_refresh_artist_releases():
                 queue,
                 "src.jobs.artist_releases.refresh_artist_releases",
                 artist_id,
-                kwargs={"force": force},
-                job_id=f"artist-releases:{artist_id}",
+                force=force,
+                job_id=stable_job_id("artist-releases", artist_id),
                 ttl=300,
                 result_ttl=300,
                 failure_ttl=900,

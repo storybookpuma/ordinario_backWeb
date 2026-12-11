@@ -13,6 +13,16 @@ from .security import decrypt_token, encrypt_token
 logger = logging.getLogger(__name__)
 
 
+def parse_personal_features(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def spotify_personal_features_enabled():
+    return parse_personal_features(current_app.config.get("SPOTIFY_PERSONAL_FEATURES", True))
+
+
 def get_spotify_redirect_uri():
     configured = os.getenv("SPOTIFY_REDIRECT_URI")
     if configured:
@@ -41,6 +51,8 @@ def create_spotify_oauth(user_email, redirect_uri=None):
     )
 
 def get_valid_spotify_token(user_identity, users_repository):
+    if not spotify_personal_features_enabled():
+        return None
     try:
         user = users_repository.find_basic_by_identity(user_identity)
         if not user:

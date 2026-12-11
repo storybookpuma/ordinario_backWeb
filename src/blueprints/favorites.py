@@ -5,8 +5,9 @@ import logging
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
 from ..services.monthly_wrapped import wrapped_cache_prefix
+from ..spotify_integration import spotify_personal_features_enabled
 from ..utils.cache import entity_state_cache_key, invalidate_after_write, invalidate_user_home_caches, invalidate_user_profile_caches
-from ..utils.jobs import create_queue, enqueue_job
+from ..utils.jobs import create_queue, enqueue_job, stable_job_id
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("favorites", __name__)
@@ -48,7 +49,7 @@ def _enqueue_taste_profile_recompute(user):
             queue,
             "src.jobs.taste_profile.recompute_taste_profile_job",
             user_email,
-            job_id=f"taste-profile:{user_id}",
+            job_id=stable_job_id("taste-profile", user_id),
             ttl=900,
             result_ttl=900,
             failure_ttl=86400,
@@ -91,7 +92,7 @@ def _refresh_after_change(user, entity_type, entity_id, changed):
         "favorite change",
         lambda: _invalidate_profile_caches(user["_id"], entity_type, entity_id),
     )
-    if changed:
+    if changed and spotify_personal_features_enabled():
         _enqueue_taste_profile_recompute(user)
 
 
@@ -111,6 +112,9 @@ def add_favorite():
         user = repos.users.find_basic_by_identity(get_jwt_identity())
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
+
+        if not spotify_personal_features_enabled():
+            name = image = artist = None
 
         new_favorite = {
             "entityType": entity_type,

@@ -1,5 +1,6 @@
 def run_spotify_import_job(user_id, filename, storage_path, mode="replace"):
     from src.app import app
+    from src.spotify_integration import spotify_personal_features_enabled
     from src.services.spotify_import import import_spotify_history
     from src.services.taste_profile import safe_recompute_taste_profile
     from src.utils.cache import invalidate_spotify_view_caches
@@ -13,6 +14,8 @@ def run_spotify_import_job(user_id, filename, storage_path, mode="replace"):
         bucket = app.config["SPOTIFY_IMPORT_BUCKET"]
         cache = app.extensions.get("cache")
         try:
+            if not spotify_personal_features_enabled():
+                return {"skipped": True, "code": "spotify_personal_features_disabled"}
             with storage.download_storage_stream(bucket, storage_path, app.config["SPOTIFY_IMPORT_MAX_CONTENT_LENGTH"]) as stream:
                 result = import_spotify_history(repos, user_id, filename=filename, file_bytes=stream, mode=mode)
         finally:

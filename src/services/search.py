@@ -2,13 +2,19 @@ import logging
 
 import spotipy
 from requests import RequestException
+from redis.exceptions import RedisError
 
 from ..serializers import serialize_public_profile
 from ..spotify_integration import get_valid_spotify_token
+from .catalog_cards import remember_catalog_cards
 from .music_catalog import get_spotify_app_token
 
 
 logger = logging.getLogger(__name__)
+
+
+class CatalogSearchUnavailable(Exception):
+    """The provider failed and no local result is available."""
 
 
 def normalize_search_query(query):
@@ -57,15 +63,16 @@ def rank_search_results(results, query):
     return sorted(results, key=score, reverse=True)
 
 
-def spotify_search_results(search_type, query, limit, access_token, *, offset=0):
+def spotify_search_results(search_type, query, limit, access_token, *, offset=0, market=None):
     if not access_token or offset > 1000:
         return []
     spotify_type = {"song": "track", "album": "album", "artist": "artist"}[search_type]
-    sp = spotipy.Spotify(auth=access_token, requests_timeout=8)
+    sp = spotipy.Spotify(auth=access_token, requests_timeout=3, retries=0, status_retries=0)
     items = []
     while len(items) < limit and offset <= 1000:
         page_size = min(10, limit - len(items))
-        results = sp.search(q=query, type=spotify_type, limit=page_size, offset=offset)
+        market_options = {"market": market} if market else {}
+        results = sp.search(q=query, type=spotify_type, limit=page_size, offset=offset, **market_options)
         page = results.get(f"{spotify_type}s") or {}
         page_items = page.get("items") or []
         items.extend(page_items)
@@ -126,34 +133,8 @@ def spotify_search_results(search_type, query, limit, access_token, *, offset=0)
     return [card for card in cards if card.get("id") and card.get("name")]
 
 
-def upsert_search_cards(music_entities, search_type, cards):
-    payloads = {}
-    for card in cards:
-        metadata = {
-            "release_date": card.get("release_date"),
-            "total_tracks": card.get("total_tracks"),
-            "genres": card.get("genres") or [],
-            "popularity": card.get("popularity", 0),
-            "followers": card.get("followers", 0),
-            "preview_url": card.get("preview_url"),
-        }
-        entity_id = card["id"]
-        payloads.setdefault(entity_id, {
-            "entity_type": search_type,
-            "spotify_id": entity_id,
-            "name": card.get("name"),
-            "image": card.get("image") or card.get("cover_image"),
-            "artist": card.get("artist"),
-            "album": card.get("album"),
-            "spotify_url": card.get("url"),
-            "metadata": {k: v for k, v in metadata.items() if v not in (None, [], "")},
-        })
-    if payloads:
-        music_entities.insert_search_cards(list(payloads.values()))
-
-
-def search_profiles(users, cache, query, limit, offset, current_user):
-    cache_key = f"search:v3:profile-candidates:{query}:{limit}:{offset}"
+def search_profiles(users, cache, query, limit, offset, current_user, *, market="MX"):
+    cache_key = f"search:v3:profile-candidates:{market}:{query}:{limit}:{offset}"
     candidates = cache.get(cache_key)
     if candidates is None:
         candidates = []
@@ -174,32 +155,112 @@ def search_profiles(users, cache, query, limit, offset, current_user):
     ]
 
 
-def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, identity):
-    search_key = f"{search_type}:{query}:{limit}:{offset}"
-    catalog_key = f"search:v4:catalog:{search_key}"
-    account_key = f"search:v4:account:{user_id}:{search_key}"
-    for key in (catalog_key, account_key):
+def _provider_search(cache, key, fetch):
+    """Coalesce search results and remember a brief backoff independently."""
+    release = None
+    backoff_key = f"{key}:unavailable"
+    try:
         cached = cache.get(key)
         if cached is not None:
             return cached
+        if cache.get(backoff_key):
+            raise CatalogSearchUnavailable
+        acquire = getattr(cache, "acquire_build_lock", None)
+        if acquire:
+            release = acquire(key, wait_seconds=1.0, lease_seconds=45)
+            cached = cache.get(key)
+            if cached is not None:
+                if release:
+                    release()
+                return cached
+            if release is None or cache.get(backoff_key):
+                if release:
+                    release()
+                raise CatalogSearchUnavailable
+    except RedisError:
+        if release:
+            release()
+            release = None
+        return fetch()
 
-    db_rows = repos.music_entities.search(search_type, query, limit=limit, offset=offset)
-    db_results = [entity_search_card(row) for row in db_rows]
-    db_results = [item for item in db_results if item.get("id") and item.get("name")]
+    try:
+        results = fetch()
+        try:
+            cache.set(key, results, ttl=120)
+        except RedisError:
+            logger.warning("Could not cache provider search", exc_info=True)
+        return results
+    except spotipy.SpotifyException as error:
+        if error.http_status == 429:
+            try:
+                delay = int((error.headers or {}).get("Retry-After", 0))
+                if delay > 0:
+                    cache.set(backoff_key, True, ttl=delay)
+            except (TypeError, ValueError, RedisError):
+                logger.debug("Could not cache search cooldown", exc_info=True)
+        raise
+    finally:
+        if release:
+            release()
+
+
+def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, identity, market="MX"):
+    search_key = f"{market}:{search_type}:{query}:{limit}:{offset}"
+    catalog_key = f"search:v6:catalog:{search_key}"
+    account_key = f"search:v6:account:{user_id}:{search_key}"
+    for key in (catalog_key, account_key):
+        try:
+            cached = cache.get(key)
+        except RedisError:
+            break
+        if cached is not None:
+            return cached
+
+    local_key = f"search:v6:local:{search_key}"
+    try:
+        db_results = cache.get(local_key)
+    except RedisError:
+        db_results = None
+    if db_results is None:
+        db_rows = repos.music_entities.search(search_type, query, limit=limit, offset=offset)
+        db_results = [entity_search_card(row) for row in db_rows]
+        db_results = [item for item in db_results if item.get("id") and item.get("name")]
+        try:
+            cache.set(local_key, db_results, ttl=30)
+        except RedisError:
+            pass
     source = "read_model"
     results = db_results[:limit]
 
     catalog_complete = len(results) == limit
     cacheable = True
-    if not catalog_complete:
+    if not catalog_complete and offset <= 1000:
         try:
-            access_token = get_valid_spotify_token(identity, repos.users) or get_spotify_app_token()
-            spotify_results = spotify_search_results(search_type, query, limit, access_token, offset=offset)
-            cacheable = bool(access_token)
-        except (spotipy.exceptions.SpotifyException, RequestException):
+            user_token = get_valid_spotify_token(identity, repos.users)
+            access_token = user_token or get_spotify_app_token()
+            if access_token:
+                scope = f"account:{user_id}" if user_token else "app"
+                provider_key = f"search:v6:provider:{scope}:{search_key}"
+                market_options = {} if user_token else {"market": market}
+                def fetch():
+                    cards = spotify_search_results(
+                        search_type, query, limit, access_token, offset=offset, **market_options,
+                    )
+                    if not user_token:
+                        remember_catalog_cards(cache, market, search_type, cards)
+                    return cards
+
+                spotify_results = _provider_search(cache, provider_key, fetch)
+            else:
+                spotify_results = []
+                cacheable = False
+        except (spotipy.exceptions.SpotifyException, RequestException, CatalogSearchUnavailable):
             logger.warning("Spotify search unavailable; serving local results", exc_info=True)
             spotify_results = []
             cacheable = False
+
+        if not cacheable and not results:
+            raise CatalogSearchUnavailable
 
         seen = {item["id"] for item in results}
         for item in spotify_results:
@@ -209,15 +270,14 @@ def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, 
                 if len(results) == limit:
                     break
         if spotify_results:
-            try:
-                upsert_search_cards(repos.music_entities, search_type, spotify_results)
-            except RequestException:
-                logger.warning("Could not hydrate local search catalog", exc_info=True)
             source = "hybrid" if db_results else "spotify_live"
 
     legacy_key = {"song": "tracks", "album": "albums", "artist": "artists"}[search_type]
     results = rank_search_results(results, query)
     payload = {"type": search_type, "results": results, legacy_key: results, "source": source}
-    if cacheable:
-        cache.set(catalog_key if catalog_complete else account_key, payload, ttl=300)
+    if cacheable and (catalog_complete or offset > 1000):
+        try:
+            cache.set(catalog_key if catalog_complete else account_key, payload, ttl=300)
+        except RedisError:
+            logger.warning("Could not cache local search", exc_info=True)
     return payload

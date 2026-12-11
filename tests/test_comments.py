@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
+from src.blueprints.community_rules import RULES_VERSION
 from src.repositories.supabase.comments_repository import SupabaseCommentsRepository
 from src.utils.timestamp_cursor import parse_timestamp_cursor
 
@@ -73,6 +74,13 @@ class FakeCommentsRepository:
         if c and c["entity_type"] == entity_type and c["entity_id"] == str(entity_id):
             return dict(c)
         return None
+
+    def set_review_title(self, comment_id, entity_type, entity_id, user_id, title):
+        row = self.find_for_entity(comment_id, entity_type, entity_id, root_only=True)
+        if not row or row["user_id"] != str(user_id):
+            return False
+        self.comments[str(comment_id)]["review_title"] = title
+        return True
 
     def delete_by_id(self, comment_id):
         self.comments.pop(str(comment_id), None)
@@ -182,11 +190,17 @@ class FakeNotificationsRepository:
 
 
 class FakeUsersRepository:
+    def blocked_pair(self, first, second):
+        return False
+
     def __init__(self):
         self.users = {
             "user-1": {"_id": "user-1", "id": "user-1", "email": "alice@example.com", "username": "Alice", "profile_picture": ""},
             "user-2": {"_id": "user-2", "id": "user-2", "email": "bob@example.com", "username": "Bob", "profile_picture": ""},
         }
+
+        for user in self.users.values():
+            user["community_rules_version"] = RULES_VERSION
 
     def find_basic_by_email(self, email):
         return next((u for u in self.users.values() if u["email"] == email), None)
@@ -243,7 +257,7 @@ class CommentsTests(unittest.TestCase):
             response = self.client.post(
                 "/song/song-1/comments",
                 headers=self.auth_headers(self.alice_token),
-                json={"comment_text": "Saved once"},
+                json={"comment_text": "Saved once", "review_title": "Review saved"},
             )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json["comment"]["comment_text"], "Saved once")
@@ -252,18 +266,82 @@ class CommentsTests(unittest.TestCase):
         response = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Great song!", "name": "Test Song", "artist": "Test Artist"},
+            json={"comment_text": "Great song!", "review_title": "Great song", "name": "Test Song", "artist": "Test Artist"},
         )
         self.assertEqual(response.status_code, 201)
         data = response.get_json()
         self.assertEqual(data["comment"]["comment_text"], "Great song!")
         self.assertEqual(data["comment"]["reply_count"], 0)
 
+    def test_review_title_is_required_for_updates_and_only_owner_can_edit(self):
+        path = "/song/song-title/comments"
+        alice = self.auth_headers(self.alice_token)
+        bob = self.auth_headers(self.bob_token)
+        review_id = str(uuid4())
+        with patch.object(self.comments, "create", side_effect=lambda comment: FakeCommentsRepository.create(
+            self.comments, {**comment, "id": review_id}
+        )):
+            created = self.client.post(path, headers=alice, json={
+                "comment_text": "El cuerpo de la reseña", "review_title": "  Buen disco  ",
+            })
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json["comment"]["review_title"], "Buen disco")
+
+        url = f"{path}/{review_id}"
+        self.assertEqual(self.client.patch(url, headers=bob, json={"review_title": "Ajeno"}).status_code, 404)
+        self.assertEqual(self.client.patch(url, headers=alice, json={}).status_code, 400)
+        saved = self.client.patch(url, headers=alice, json={"review_title": "  Otro título  "})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json["review_title"], "Otro título")
+        self.assertEqual(self.client.get(url, headers=alice).json["comment"]["comment_text"], "El cuerpo de la reseña")
+        for value in ("", "  ", None, "x" * 81):
+            with self.subTest(value=value):
+                result = self.client.patch(url, headers=alice, json={"review_title": value})
+                self.assertEqual(result.status_code, 400)
+                self.assertIn("review_title", result.json["errors"])
+        self.assertEqual(self.client.get(url, headers=alice).json["comment"]["review_title"], "Otro título")
+
+    def test_root_reviews_require_a_title_but_profile_comments_do_not(self):
+        alice = self.auth_headers(self.alice_token)
+        for entity in ("song", "album", "artist"):
+            path = f"/{entity}/title-test/comments"
+            for payload in ({}, {"review_title": ""}, {"review_title": "  "}, {"review_title": None}):
+                with self.subTest(entity=entity, payload=payload):
+                    invalid = self.client.post(path, headers=alice, json={"comment_text": "Texto", **payload})
+                    self.assertEqual(invalid.status_code, 400)
+                    self.assertIn("review_title", invalid.json["errors"])
+            valid = self.client.post(path, headers=alice, json={"comment_text": "Texto", "review_title": "x" * 80})
+            self.assertEqual(valid.status_code, 201)
+        profile = self.client.post("/profile/user-2/comments", headers=alice, json={"comment_text": "Comentario"})
+        self.assertEqual(profile.status_code, 201)
+
+    def test_legacy_review_without_title_remains_visible_and_can_add_one(self):
+        alice = self.auth_headers(self.alice_token)
+        review_id = str(uuid4())
+        self.comments.create({
+            "id": review_id, "entity_type": "artist", "entity_id": "legacy", "user_id": "user-1",
+            "comment_text": "Reseña anterior", "review_title": None,
+        })
+        path = f"/artist/legacy/comments/{review_id}"
+        self.assertEqual(self.client.get(path, headers=alice).json["comment"]["comment_text"], "Reseña anterior")
+        updated = self.client.patch(path, headers=alice, json={"review_title": "Título agregado"})
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json["review_title"], "Título agregado")
+
+    def test_review_title_rejects_replies_and_oversized_titles(self):
+        path = "/album/album-title/comments"
+        alice = self.auth_headers(self.alice_token)
+        for payload in ({"review_title": "Título", "parent_id": "reply"}, {"review_title": "x" * 81}):
+            with self.subTest(payload=payload):
+                response = self.client.post(path, headers=alice, json={"comment_text": "Texto", **payload})
+                self.assertEqual(response.status_code, 400)
+        self.assertFalse(self.comments.comments)
+
     def test_create_reply_creates_notification(self):
         parent = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Parent comment"},
+            json={"comment_text": "Parent comment", "review_title": "Parent review"},
         )
         parent_id = parent.get_json()["comment"]["_id"]
 
@@ -282,7 +360,7 @@ class CommentsTests(unittest.TestCase):
         root_url = "/song/song-test/comments"
         alice = self.auth_headers(self.alice_token)
         bob = self.auth_headers(self.bob_token)
-        root = self.client.post(root_url, headers=alice, json={"comment_text": "root"}).json["comment"]["_id"]
+        root = self.client.post(root_url, headers=alice, json={"comment_text": "root", "review_title": "Root review"}).json["comment"]["_id"]
         reply = self.client.post(root_url, headers=alice, json={
             "comment_text": "reply", "parent_id": root,
         }).json["comment"]["_id"]
@@ -362,12 +440,12 @@ class CommentsTests(unittest.TestCase):
         self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "First comment"},
+            json={"comment_text": "First comment", "review_title": "First review"},
         )
         self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.bob_token),
-            json={"comment_text": "Second comment"},
+            json={"comment_text": "Second comment", "review_title": "Second review"},
         )
 
         response = self.client.get(
@@ -402,7 +480,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "To be deleted"},
+            json={"comment_text": "To be deleted", "review_title": "To be deleted"},
         )
         comment_id = created.get_json()["comment"]["_id"]
 
@@ -417,7 +495,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Alice's comment"},
+            json={"comment_text": "Alice's comment", "review_title": "Alice review"},
         )
         comment_id = created.get_json()["comment"]["_id"]
 
@@ -431,7 +509,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Likeable comment"},
+            json={"comment_text": "Likeable comment", "review_title": "Likeable review"},
         )
         comment_id = created.get_json()["comment"]["_id"]
 
@@ -455,7 +533,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Likeable comment"},
+            json={"comment_text": "Likeable comment", "review_title": "Likeable review"},
         )
         comment_id = created.get_json()["comment"]["_id"]
         path = f"/song/song-1/comments/{comment_id}/like"
@@ -490,7 +568,7 @@ class CommentsTests(unittest.TestCase):
         self.cache.set(key, "cached count")
         self.cache.set(other_key, "other count")
         headers = self.auth_headers(self.alice_token)
-        response = self.client.post("/song/song-1/comments", headers=headers, json={"comment_text": "New comment"})
+        response = self.client.post("/song/song-1/comments", headers=headers, json={"comment_text": "New comment", "review_title": "New review"})
         self.assertEqual(response.status_code, 201)
         self.assertIsNone(self.cache.get(key))
         self.assertEqual(self.cache.get(other_key), "other count")
@@ -506,7 +584,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "My comment"},
+            json={"comment_text": "My comment", "review_title": "My review"},
         )
         comment_id = created.get_json()["comment"]["_id"]
 
@@ -521,7 +599,7 @@ class CommentsTests(unittest.TestCase):
         created = self.client.post(
             "/song/song-1/comments",
             headers=self.auth_headers(self.alice_token),
-            json={"comment_text": "Reportable"},
+            json={"comment_text": "Reportable", "review_title": "A review"},
         )
         comment_id = created.get_json()["comment"]["_id"]
 

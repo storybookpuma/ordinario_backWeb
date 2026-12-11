@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eliminar cuenta · SongBox</title>
+<style>
+:root{color-scheme:dark;font:100%/1.55 system-ui;background:#171515;color:#faf5ff}
+main{max-width:29rem;margin:6vh auto;padding:1.3rem}h1{line-height:1.15}
+label,button{display:block;margin:1rem 0}input:not([type=checkbox]),button{box-sizing:border-box;width:100%;padding:.8rem;font:inherit;border-radius:.55rem}
+button{background:#ecc4cf;color:#271a20;font-weight:700} :focus-visible{outline:3px solid #cdafef;outline-offset:2px}
+</style>
+<main><p>SongBox</p>
+{% if done %}<h1>Cuenta eliminada</h1><p>Tu perfil público ya no está disponible. Puedes cerrar esta página.</p>
+{% else %}<h1>Eliminar mi cuenta</h1>
+<p>Se eliminarán tu perfil público, reseñas, respuestas, votos, favoritos y relaciones de seguimiento. Esta acción es definitiva.</p>
+<p>Si contrataste Plus, administra la renovación desde la tienda donde lo compraste.</p>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+<form method="post"><input type="hidden" name="csrf" value="{{ session.get('delete_csrf','') }}">
+<label>Correo de SongBox<input name="email" type="email" autocomplete="username" required maxlength="120"></label>
+<label>Contraseña actual<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+<label><input name="confirm" type="checkbox" value="yes" required> Entiendo que perderé mi cuenta y su contenido.</label>
+<button type="submit">Eliminar mi cuenta definitivamente</button></form>{% endif %}</main></html>

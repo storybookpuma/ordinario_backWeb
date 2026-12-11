@@ -53,7 +53,7 @@ class SpotifyHomeTests(unittest.TestCase):
     def test_catalog_auth_does_not_request_private_spotify_data(self, spotify):
         client = spotify.return_value
         client.search.return_value = {"albums": {"items": []}}
-        self.assertEqual(fetch_spotify_home("app-token", signed_in=False), {"albums": []})
+        self.assertEqual(fetch_spotify_home("app-token", signed_in=False)["albums"], [])
         client.current_user_top_artists.assert_not_called()
         client.current_user_recently_played.assert_not_called()
 
@@ -227,7 +227,7 @@ class MobileHomeRankingTests(unittest.TestCase):
             response = client.get("/mobile/home", headers=headers)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([album["id"] for album in response.json["albums"]], ["album-1"])
+        self.assertEqual([album["id"] for album in response.json["moreAlbums"]], ["album-1"])
         self.assertTrue(response.json["topRatedUnavailable"])
         self.assertEqual(response.json["topRated"], [])
         self.assertTrue(response.json["historyVerified"])

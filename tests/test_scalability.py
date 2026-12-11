@@ -198,7 +198,7 @@ class ScalabilityTests(unittest.TestCase):
             route = "/search?type=song&q=catalog&limit=1"
             self.assertEqual(client.get(route, headers=alice).json["results"][0]["id"], "catalog")
             self.assertEqual(client.get(route, headers=bob).json["results"][0]["id"], "catalog")
-            self.assertEqual(repos.music_entities.search.call_count, 3)
+            self.assertEqual(repos.music_entities.search.call_count, 2)
             spotify.assert_not_called()
 
     def test_supabase_session_tracks_calls_in_request(self):

@@ -7,6 +7,7 @@ from redis.exceptions import RedisError
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
 from ..services.rating_effects import refresh_rating_views
+from ..spotify_integration import spotify_personal_features_enabled
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("ratings", __name__)
@@ -38,6 +39,9 @@ def _validate_rating_payload(data):
     name = get_string_field(data, "name", required=False, max_length=200)
     image = get_string_field(data, "image", required=False, max_length=1000)
     artist = get_string_field(data, "artist", required=False, max_length=200)
+
+    if not spotify_personal_features_enabled():
+        name = image = artist = None
 
     return entity_type, entity_id, rating, name, image, artist
 

@@ -39,6 +39,9 @@ class VideosTests(unittest.TestCase):
 
     def setUp(self):
         app = self.app_module.create_app({"TESTING": True, "REDIS_URL": None})
+        subject = patch.object(app.extensions["repositories"].users, "session_subject_since", return_value=0)
+        subject.start()
+        self.addCleanup(subject.stop)
         self.client = app.test_client()
         with app.app_context():
             self.token = self.app_module.create_access_token(identity="viewer@example.com")

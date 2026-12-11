@@ -20,6 +20,8 @@ from redis import Redis
 from redis.exceptions import RedisError
 from rq import Worker
 
+from src.utils.jobs import SPOTIFY_IMPORT_QUEUE, SPOTIFY_SHORT_QUEUE
+
 BACKEND = Path(__file__).resolve().parents[1]
 ENV_FILE = BACKEND / ".env.local"
 FRONTEND = BACKEND.parent / "frontend"
@@ -264,14 +266,18 @@ def run_dev(host, *, check_only):
             print(f"Expo Go: exp://{host}:{EXPO_PORT}", flush=True)
             return
 
-        workers = Worker.all(connection=redis)
-        worker = None
-        if not any("spotify" in item.queue_names() for item in workers):
-            worker = start_child(stack, [sys.executable, "-m", "scripts.local_dev", "worker"], cwd=BACKEND)
+        active_queues = {
+            name for worker in Worker.all(connection=redis) for name in worker.queue_names()
+        }
+        new_workers = [
+            start_child(stack, [sys.executable, "-m", "scripts.local_dev", service], cwd=BACKEND)
+            for queue, service in ((SPOTIFY_SHORT_QUEUE, "worker"), (SPOTIFY_IMPORT_QUEUE, "import-worker"))
+            if queue not in active_queues
+        ]
 
         if expo_ready:
             print(f"Metro ya está activo. Abre exp://{host}:{EXPO_PORT} en Expo Go.", flush=True)
-            process = spotify_callback or worker
+            process = spotify_callback or next(iter(new_workers), None)
             if process is not None:
                 sys.exit(process.wait())
             return
@@ -291,7 +297,7 @@ def run_dev(host, *, check_only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("service", choices=("prepare", "redis", "api", "worker", "spotify-callback", "dev"))
+    parser.add_argument("service", choices=("prepare", "redis", "api", "worker", "import-worker", "spotify-callback", "dev"))
     parser.add_argument("--host", help="IP a usar en los modos api y dev.")
     parser.add_argument("--check", action="store_true", help="Verifica el entorno sin iniciar procesos (modo dev).")
     args = parser.parse_args()
@@ -326,7 +332,8 @@ def main():
         command = [sys.executable, "-m", "flask", "--app", "src.app:create_app", "run", "--host", host, "--port", str(port)]
     else:
         rq_cli = Path(sys.executable).with_name("rq")
-        command = [sys.executable, str(rq_cli), "worker", "--with-scheduler", "--url", env["REDIS_URL"], "spotify"]
+        queue_name = SPOTIFY_IMPORT_QUEUE if args.service == "import-worker" else SPOTIFY_SHORT_QUEUE
+        command = [sys.executable, str(rq_cli), "worker", "--with-scheduler", "--url", env["REDIS_URL"], queue_name]
     os.execve(sys.executable, command, env)
 
 

@@ -25,6 +25,9 @@ class InstrumentedSupabaseSession(requests.Session):
 
 
 ALLOWED_TABLES = {
+    "review_moderators",
+    "password_reset_links",
+    "account_deletion_cleanup",
     "spotify_import_staging",
     "app_users",
     "artist_release_refreshes",
@@ -36,6 +39,7 @@ ALLOWED_TABLES = {
     "follows",
     "music_entities",
     "music_signals",
+    "profile_featured_reviews",
     "notifications",
     "ratings",
     "reviews",
@@ -50,12 +54,22 @@ ALLOWED_TABLES = {
 }
 
 ALLOWED_RPCS = {
+    "accept_community_rules",
+    "report_songbox_profile", "pending_profile_reports", "decide_profile_report",
+    "pending_review_reports",
+    "resolve_review_report",
+    "consume_password_reset",
+    "delete_songbox_account",
     "expire_spotify_imports",
     "activity_feed",
     "activity_feed_page",
     "entity_comment_count",
     "finish_spotify_history_import",
     "profile_social_counts",
+    "profile_music_journal",
+    "profile_music_journal_page",
+    "profile_own_music_journal_page",
+    "set_profile_featured_review",
     "reconcile_revenuecat_entitlement",
     "rating_summary",
     "top_rated_entities",

@@ -23,6 +23,8 @@ class SupabaseCommentsRepository:
         }
         if comment.get("parent_id"):
             payload["parent_id"] = comment["parent_id"]
+        if comment.get("review_title"):
+            payload["review_title"] = comment["review_title"]
         row = self.client.insert_one(self.comments_table, payload)
         if not row:
             return None
@@ -45,6 +47,13 @@ class SupabaseCommentsRepository:
         if include_parent:
             result["parent_id"] = row.get("parent_id")
         return result
+
+    def set_review_title(self, comment_id, entity_type, entity_id, user_id, title):
+        filters = {
+            "id": str(comment_id), "entity_type": entity_type, "entity_id": str(entity_id),
+            "user_id": str(user_id), "parent_id": "is.null",
+        }
+        return bool(self.client.update(self.comments_table, filters, {"review_title": title}))
 
     def delete_by_id(self, comment_id):
         return self.client.delete(self.comments_table, id=str(comment_id))
@@ -120,20 +129,10 @@ class SupabaseCommentsRepository:
         return self._to_app_comments(rows)
 
     def report(self, comment_id, reporter_id, reason=None):
-        existing_report = self.client.select_one(
-            "content_reports",
-            reporter_id=str(reporter_id),
-            content_type="comment",
-            content_id=str(comment_id),
-        )
-        if existing_report:
-            return existing_report
-        return self.client.insert_one("content_reports", {
-            "reporter_id": str(reporter_id),
-            "content_type": "comment",
-            "content_id": str(comment_id),
-            "reason": reason,
-        })
+        self.client.upsert_many("content_reports", [{
+            "reporter_id": str(reporter_id), "content_type": "comment",
+            "content_id": str(comment_id), "reason": reason,
+        }], on_conflict="reporter_id,content_type,content_id", ignore_duplicates=True)
 
     def reply_counts(self, comment_ids):
         ids = [str(cid) for cid in comment_ids if cid]
@@ -195,6 +194,7 @@ class SupabaseCommentsRepository:
                 "user_photo": user.get("profile_picture", "") if user else "",
                 "user_email": user.get("email", "") if user else "",
                 "comment_text": comment["comment_text"],
+                "review_title": comment.get("review_title"),
                 "name": comment.get("name"),
                 "image": comment.get("image"),
                 "artist": comment.get("artist"),

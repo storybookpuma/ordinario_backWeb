@@ -36,3 +36,15 @@ def get_basic_user(repos):
     if user and cache:
         cache.set(cache_key, user, ttl=60)
     return user
+
+
+def profile_hidden(repos, target_id):
+    identity = get_jwt_identity()
+    if not identity:
+        return False
+    if "@" in str(identity):
+        user = repos.users.find_basic_by_identity(identity)
+        if not user:
+            return True
+        identity = user["_id"]
+    return str(identity) != str(target_id) and repos.users.blocked_pair(identity, target_id)

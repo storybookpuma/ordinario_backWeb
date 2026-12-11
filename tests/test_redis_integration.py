@@ -1,8 +1,10 @@
+import importlib
 import operator
 import os
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock, patch
 
 from src.utils.cache import RedisCache
 
@@ -40,4 +42,61 @@ class RedisIntegrationTests(unittest.TestCase):
             self.assertEqual(job.meta["user_id"], "test-owner")
         finally:
             job.delete()
+            queue.delete(delete_jobs=True)
+
+
+    def test_reserved_rq_ids_enqueue_from_all_maintenance_callers(self):
+        from rq import Queue
+        from rq.job import Job
+        from src.blueprints import favorites
+        from src.blueprints.mobile import admin
+        from src.services import artist_releases, rating_effects
+        from src.utils.jobs import stable_job_id
+
+        app_module = importlib.import_module("src.app")
+        queue = Queue(self.prefix, connection=self.cache.client)
+        repos = MagicMock()
+        repos.artist_releases.should_refresh.return_value = True
+        config = {"TESTING": True, "REDIS_URL": os.environ["REDIS_TEST_URL"], "IS_PRODUCTION": False}
+        app = app_module.create_app(config, repos=repos, cache=self.cache)
+        user_rating = {"_id": f"{self.prefix}:rating", "email": "rate@example.invalid"}
+        user_favorite = {"_id": f"{self.prefix}:favorite", "email": "fav@example.invalid"}
+        selected_artist = f"{self.prefix}:manual"
+        suggested_artist = f"{self.prefix}:auto"
+        expected = {
+            stable_job_id("taste-profile", user_rating["_id"]): ("src.jobs.taste_profile.recompute_taste_profile_job", user_rating["email"]),
+            stable_job_id("taste-profile", user_favorite["_id"]): ("src.jobs.taste_profile.recompute_taste_profile_job", user_favorite["email"]),
+            stable_job_id("artist-releases", selected_artist): ("src.jobs.artist_releases.refresh_artist_releases", selected_artist),
+            stable_job_id("artist-releases", suggested_artist): ("src.jobs.artist_releases.refresh_artist_releases", suggested_artist),
+        }
+        try:
+            with (
+                patch.object(rating_effects, "create_queue", return_value=queue),
+                patch.object(favorites, "create_queue", return_value=queue),
+                patch.object(admin, "create_queue", return_value=queue),
+                patch.object(artist_releases, "create_queue", return_value=queue),
+                patch.dict(os.environ, {"BACKFILL_SECRET": "synthetic-only"}),
+            ):
+                with app.app_context():
+                    self.assertIsNotNone(rating_effects._enqueue_taste_profile_recompute(config["REDIS_URL"], user_rating))
+                    self.assertIsNotNone(favorites._enqueue_taste_profile_recompute(user_favorite))
+                    self.assertIsNotNone(artist_releases.enqueue_artist_release_refresh(repos, suggested_artist))
+                response = app.test_client().post(
+                    "/mobile/admin/refresh-artist-releases",
+                    json={"artistId": selected_artist, "force": True},
+                    headers={"X-Backfill-Secret": "synthetic-only"},
+                )
+                self.assertEqual(response.status_code, 202, response.json)
+                self.assertEqual(response.json["jobId"], stable_job_id("artist-releases", selected_artist))
+
+            self.assertEqual(set(queue.job_ids), expected.keys())
+            for job_id, (target, argument) in expected.items():
+                self.assertRegex(job_id, r"^songbox-[a-z-]+-[0-9a-f]{64}$")
+                job = Job.fetch(job_id, connection=self.cache.client)
+                self.assertEqual(job.func_name, target)
+                self.assertEqual(job.args, (argument,))
+                self.assertTrue(job.retry_intervals)
+                if job.id == response.json["jobId"]:
+                    self.assertEqual(job.kwargs, {"force": True})
+        finally:
             queue.delete(delete_jobs=True)

@@ -8,15 +8,31 @@ services:
     envVars:
       - key: APP_ENV
         value: production
+      - key: SPOTIFY_PERSONAL_FEATURES
+        value: "false"
       - key: PYTHON_VERSION
         value: 3.11.10
   - type: worker
     name: songbox-worker
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: rq worker --url $REDIS_URL spotify
+    startCommand: rq worker --with-scheduler --url $REDIS_URL account-mail spotify
     envVars:
       - key: APP_ENV
         value: production
+      - key: SPOTIFY_PERSONAL_FEATURES
+        value: "false"
+      - key: PYTHON_VERSION
+        value: 3.11.10
+  - type: worker
+    name: songbox-import-worker
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: rq worker --with-scheduler --url $REDIS_URL spotify-imports
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: SPOTIFY_PERSONAL_FEATURES
+        value: "false"
       - key: PYTHON_VERSION
         value: 3.11.10

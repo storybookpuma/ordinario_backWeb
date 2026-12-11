@@ -5,6 +5,7 @@ import logging
 
 from ..utils.api import get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit, internal_error
 from ..services.taste_profile import safe_recompute_taste_profile
+from .community_rules import has_accepted_rules, rules_required
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("reviews", __name__)
@@ -70,6 +71,8 @@ def create_review():
         if not user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
+        if not has_accepted_rules(user):
+            return rules_required()
         review = repos.reviews.create(user["_id"], entity_type, entity_id, review_text, spotify_id=spotify_id, rating_id=rating_id, language=language)
         repos.music_signals.create(
             user["_id"],

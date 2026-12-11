@@ -5,7 +5,7 @@ import threading
 from datetime import datetime, date
 from collections.abc import Callable
 
-from redis.exceptions import RedisError
+from redis.exceptions import LockError, RedisError
 
 try:
     import redis
@@ -14,15 +14,23 @@ except ImportError:  # pragma: no cover - optional production dependency
 
 logger = logging.getLogger(__name__)
 MOBILE_CACHE_VERSION = "v9"
-MOBILE_HOME_CACHE_VERSION = "v12"
+MOBILE_HOME_CACHE_VERSION = "v14"
 
 
-def mobile_entity_public_cache_key(entity_type, entity_id):
-    return f"mobile:entity_public:v10:{entity_type}:{entity_id}"
+def mobile_entity_public_cache_key(entity_type, entity_id, market=None):
+    base = f"mobile:entity_public:v11:{entity_type}:{entity_id}"
+    return f"{base}:market:{market}" if market else base
 
 
-def mobile_home_cache_key(user_id):
-    return f"mobile:home:{MOBILE_HOME_CACHE_VERSION}:{user_id}"
+def invalidate_mobile_entity_public_cache(cache, entity_type, entity_id):
+    base = mobile_entity_public_cache_key(entity_type, entity_id)
+    cache.delete(base)
+    if hasattr(cache, "delete_prefix"):
+        cache.delete_prefix(f"{base}:market:")
+
+
+def mobile_home_cache_key(user_id, market="MX"):
+    return f"mobile:home:{MOBILE_HOME_CACHE_VERSION}:{user_id}:{market}"
 
 
 def _json_default(obj):
@@ -53,6 +61,13 @@ class TimedCache:
             "value": value,
             "expires_at": time.time() + (ttl or self.default_ttl),
         }
+
+    def get_many(self, keys):
+        return {key: value for key in keys if (value := self.get(key)) is not None}
+
+    def set_many(self, values, ttl=None):
+        for key, value in values.items():
+            self.set(key, value, ttl=ttl)
 
     def delete(self, key):
         self._store.pop(key, None)
@@ -95,6 +110,26 @@ class RedisCache:
     def _key(self, key):
         return f"{self.key_prefix}:{key}"
 
+    def acquire_build_lock(self, key, *, wait_seconds, lease_seconds):
+        """Coordinate cache fills across web processes, without locking writes."""
+        lock = self.client.lock(
+            self._key(f"build_lock:{key}"), timeout=lease_seconds,
+            blocking_timeout=wait_seconds, sleep=0.035,
+        )
+        if not lock.acquire():
+            return None
+
+        def release():
+            try:
+                lock.release()
+            except LockError:
+                # This owner cannot release a lock that expired or changed owners.
+                pass
+            except RedisError:
+                logger.warning("Cache build lock could not be released; it will expire", exc_info=True)
+
+        return release
+
     def get(self, key):
         value = self.client.get(self._key(key))
         if value is None:
@@ -103,6 +138,20 @@ class RedisCache:
 
     def set(self, key, value, ttl=None):
         self.client.setex(self._key(key), ttl or self.default_ttl, json.dumps(value, default=_json_default).encode("utf-8"))
+
+    def get_many(self, keys):
+        if not keys:
+            return {}
+        values = self.client.mget([self._key(key) for key in keys])
+        return {key: json.loads(value) for key, value in zip(keys, values) if value is not None}
+
+    def set_many(self, values, ttl=None):
+        if not values:
+            return
+        with self.client.pipeline(transaction=False) as batch:
+            for key, value in values.items():
+                batch.setex(self._key(key), ttl or self.default_ttl, json.dumps(value, default=_json_default))
+            batch.execute()
 
     def delete(self, key):
         self.client.delete(self._key(key))
@@ -174,7 +223,8 @@ def invalidate_user_home_caches(cache, user_id):
     """Drop per-user home payloads (/mobile/home)."""
     if not cache or not user_id:
         return
-    cache.delete(mobile_home_cache_key(user_id))
+    prefix = f"mobile:home:{MOBILE_HOME_CACHE_VERSION}:{user_id}:"
+    cache.delete_prefix(prefix)
 
 
 def invalidate_user_profile_caches(cache, user_id):

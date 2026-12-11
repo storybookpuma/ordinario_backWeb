@@ -58,7 +58,10 @@ class SupabaseMusicEntitiesRepository:
         )
 
     def insert_search_cards(self, payloads):
-        # Search rows have limited metadata. Do not overwrite full existing records.
+        return self.insert_discovered_entities(payloads)
+
+    def insert_discovered_entities(self, payloads):
+        # Provider discovery rows have limited metadata; preserve the richer catalog.
         return self.client.upsert_many(
             self.table, payloads, on_conflict="entity_type,spotify_id",
             ignore_duplicates=True, returning=False,

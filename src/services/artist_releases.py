@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import spotipy
 from flask import current_app
 
-from ..utils.jobs import create_queue, enqueue_job
+from ..utils.jobs import create_queue, enqueue_job, stable_job_id
 from .music_catalog import is_displayable_card, spotify_image
 
 
@@ -54,13 +54,13 @@ def _upsert_release_cards(repos, artist_id, releases, limit=20):
         repos.artist_releases.upsert_many(artist_id, cards)
 
 
-def artist_release_page_from_spotify(repos, artist_id, access_token, release_type="albums", limit=30, offset=0):
+def artist_release_page_from_spotify(repos, artist_id, access_token, release_type="albums", limit=30, offset=0, *, market=None):
     if not access_token:
         return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
     album_type = "single" if release_type == "singles" else "album"
     try:
         sp = spotipy.Spotify(auth=access_token, requests_timeout=6)
-        page = sp.artist_albums(artist_id, album_type=album_type, limit=limit, offset=offset)
+        page = sp.artist_albums(artist_id, album_type=album_type, limit=limit, offset=offset, **({"country": market} if market else {}))
         releases = []
         seen = set()
         for album in page.get("items", []) or []:
@@ -76,10 +76,6 @@ def artist_release_page_from_spotify(repos, artist_id, access_token, release_typ
             seen.add(dedupe_key)
             releases.append(card)
 
-        try:
-            _upsert_release_cards(repos, artist_id, releases, limit=min(len(releases), 12))
-        except Exception:
-            current_app.logger.debug("Artist release page persist failed for %s", artist_id, exc_info=True)
         next_offset = offset + limit if page.get("next") else None
         return {
             "releases": releases,
@@ -92,9 +88,9 @@ def artist_release_page_from_spotify(repos, artist_id, access_token, release_typ
         return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
 
 
-def _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=8):
-    albums_page = artist_release_page_from_spotify(repos, artist_id, access_token, "albums", limit=per_type, offset=0)
-    singles_page = artist_release_page_from_spotify(repos, artist_id, access_token, "singles", limit=per_type, offset=0)
+def _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=8, *, market=None):
+    albums_page = artist_release_page_from_spotify(repos, artist_id, access_token, "albums", limit=per_type, offset=0, market=market)
+    singles_page = artist_release_page_from_spotify(repos, artist_id, access_token, "singles", limit=per_type, offset=0, market=market)
     return {
         "albums": albums_page["releases"][:per_type],
         "singles": singles_page["releases"][:per_type],
@@ -153,7 +149,7 @@ def artist_release_page_from_db(repos, artist_id, release_type="albums", limit=3
     }
 
 
-def artist_release_preview(repos, artist_id, access_token, per_type=8):
+def artist_release_preview(repos, artist_id, access_token, per_type=8, *, market=None):
     albums_page = artist_release_page_from_db(repos, artist_id, "albums", limit=per_type, offset=0)
     singles_page = artist_release_page_from_db(repos, artist_id, "singles", limit=per_type, offset=0)
     if albums_page["releases"] or singles_page["releases"]:
@@ -166,19 +162,21 @@ def artist_release_preview(repos, artist_id, access_token, per_type=8):
             "source": "read_model",
         }
 
-    preview = _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=per_type)
+    preview = _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=per_type, market=market)
     preview["source"] = "spotify_live"
     return preview
 
 
 def enqueue_artist_release_refresh(repos, artist_id):
+    if not current_app.config.get("SPOTIFY_PERSONAL_FEATURES", True):
+        return None
     if getattr(repos, "artist_releases", None) and not repos.artist_releases.should_refresh(artist_id):
         return None
     queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
     if not queue:
         return None
     try:
-        job_id = f"artist-releases:{artist_id}"
+        job_id = stable_job_id("artist-releases", artist_id)
         return enqueue_job(
             queue,
             "src.jobs.artist_releases.refresh_artist_releases",
@@ -222,7 +220,8 @@ def artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
                 break
             page = sp.next(page)
 
-        _upsert_release_cards(repos, artist_id, releases, limit=60)
+        if current_app.config.get("SPOTIFY_PERSONAL_FEATURES", True):
+            _upsert_release_cards(repos, artist_id, releases, limit=60)
 
         albums = [release for release in releases if release.get("album_group") == "album"]
         singles = [release for release in releases if release.get("album_group") in ("single", "appears_on", "compilation")]
