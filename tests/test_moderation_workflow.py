@@ -1,7 +1,9 @@
 """Enable only on a disposable migrated PostgreSQL/PostgREST/Redis environment."""
 import os
 import secrets
+import subprocess
 import unittest
+from datetime import datetime, timedelta, timezone
 
 
 @unittest.skipUnless(os.getenv("SONGBOX_MODERATION_QA") == "isolated", "requires disposable database and Redis")
@@ -52,6 +54,22 @@ class ReviewModerationFlow(unittest.TestCase):
 
         version = get("/community-rules", author)["version"]
         self.assertEqual(http.put("/community-rules/accept", headers=author, json={"version": version}).status_code, 200)
+        test_path = f"/song/filter-{suffix}/comments"
+        sample = {"review_title": "Crítica", "comment_text": "La mezcla me parece horrible."}
+        for change in ({"review_title": "Eres un imbécil"}, {"comment_text": "TE VOY A MATAR"},
+                       {"comment_text": "Compra seguidores"}, {"comment_text": "\u200b"}):
+            blocked = http.post(test_path, headers=author, json={**sample, **change})
+            self.assertEqual(blocked.status_code, 422, blocked.json)
+        self.assertEqual(get(test_path, author)["comments"], [])
+        legacy = {"entityId": suffix, "entityType": "song", "reviewText": "Suicídate"}
+        self.assertEqual(http.post("/reviews", headers=author, json=legacy).status_code, 422)
+        for expected in (201, 201, 429):
+            repeated = http.post(test_path, headers=author, json=sample)
+            self.assertEqual(repeated.status_code, expected, repeated.json)
+        self.assertEqual(repeated.json["code"], "repeated_post")
+        original = get(test_path, author)["comments"][0]["_id"]
+        edit = test_path + "/" + original
+        self.assertEqual(http.patch(edit, headers=author, json={"review_title": "Mátate"}).status_code, 422)
         for verdict in ("dismissed", "actioned"):
             with self.subTest(verdict=verdict):
                 song = "qa-" + verdict + suffix
@@ -86,7 +104,13 @@ class ReviewModerationFlow(unittest.TestCase):
                     db.delete("review_moderators", user_id=reporter_id)
                 self.assertEqual(http.put(path + f"/{review}/like", headers=reporter, json={"liked": True}).status_code, 200)
                 self.assertTrue(any(n["metadata"].get("commentId") == review for n in get("/notifications", author)["notifications"]))
-                reply = http.post(path, headers=reporter, json={"parent_id": review, "comment_text": "Una respuesta"})
+                reply_body = {"parent_id": review, "comment_text": "Una respuesta"}
+                if verdict == "dismissed":
+                    self.assertEqual(http.post(path, headers=reporter, json=reply_body).status_code, 428)
+                    self.assertFalse(get("/community-rules", reporter)["accepted"])
+                    self.assertEqual(http.put("/community-rules/accept", headers=reporter, json={"version": version}).status_code, 200)
+                self.assertEqual(http.post(path, headers=reporter, json={**reply_body, "comment_text": "Mátate"}).status_code, 422)
+                reply = http.post(path, headers=reporter, json=reply_body)
                 self.assertEqual(reply.status_code, 201, reply.json)
                 reply_id = reply.json["comment"]["_id"]
                 rating = http.post("/rate_entity", headers=author, json={"entityType": "song", "entityId": song, "rating": 8})
@@ -123,3 +147,40 @@ class ReviewModerationFlow(unittest.TestCase):
         resolved = next(row for row in reports(reporter)["reported"] if row["id"] == report_id)
         self.assertEqual((resolved["status"], resolved["decision_note"]), ("reviewed", note["note"]))
         self.assertEqual(get(f"/public_profile/{author_name}")["id"], author_id)
+        self.assertIsNone(reports(author)["postingSuspendedUntil"])
+        self.assertIsNone(reports(reporter)["postingSuspendedUntil"])
+        for duration in (1, 7):
+            body = {"parent_id": original, "comment_text": f"Respuesta a revisar {duration}"}
+            created = http.post(test_path, headers=author, json=body)
+            self.assertEqual(created.status_code, 201, created.json)
+            target = created.json["comment"]["_id"]
+            report_url = f"{test_path}/{target}/report"
+            self.assertEqual(http.post(report_url, headers=reporter, json={"reason": "Acoso"}).status_code, 201)
+            case = next(row for row in reports(moderator)["pending"] if row["body"] == body["comment_text"])
+            self.assertIsNone(reports(author)["postingSuspendedUntil"])
+            self.assertEqual(decide(moderator, case["id"], "actioned").status_code, 200)
+            self.assertEqual(decide(moderator, case["id"], "actioned").status_code, 409)
+            until = datetime.fromisoformat(reports(author)["postingSuspendedUntil"])
+            remaining = (until - datetime.now(timezone.utc)).total_seconds()
+            self.assertAlmostEqual(remaining, duration * 86400, delta=10)
+            for actor in (moderator, reporter):
+                self.assertIsNone(reports(actor)["postingSuspendedUntil"])
+                self.assertNotIn(author_id, str(reports(actor)["removals"]))
+            for endpoint, payload in ((test_path, body), (test_path, sample), ("/reviews", {**legacy, "reviewText": "Otro texto"})):
+                denied = http.post(endpoint, headers=author, json=payload)
+                self.assertEqual(denied.status_code, 403, denied.json)
+                self.assertEqual(denied.json["code"], "posting_suspended")
+            self.assertEqual(http.patch(edit, headers=author, json={"review_title": "Otro título"}).status_code, 403)
+            self.assertEqual(http.post(test_path, headers=reporter, json={**body, "comment_text": f"Sigo aquí {duration}"}).status_code, 201)
+            self.assertTrue(get(test_path, author)["comments"])
+            past = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.update("app_users", {"id": author_id}, {"posting_suspended_until": past.isoformat()})
+            self.assertIsNone(reports(author)["postingSuspendedUntil"])
+        self.assertEqual(http.post(test_path, headers=author, json={**sample, "comment_text": "Puedo volver a publicar"}).status_code, 201)
+        subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", f"author={author_id}"],
+                       input="update public.posting_strikes set decided_at = now() - interval '31 days' where author_id = :'author';",
+                       text=True, check=True)
+        self.assertEqual(http.post(edit + "/report", headers=reporter, json={"reason": "Spam"}).status_code, 201)
+        final_case = next(row for row in reports(moderator)["pending"] if row["body"] == sample["comment_text"])
+        self.assertEqual(decide(moderator, final_case["id"], "actioned").status_code, 200)
+        self.assertIsNone(reports(author)["postingSuspendedUntil"])

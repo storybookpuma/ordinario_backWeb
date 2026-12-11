@@ -4,6 +4,7 @@ from flask_jwt_extended import jwt_required
 from ..utils.api import get_json_body, get_string_field, json_error, rate_limit
 from ..utils.cache import invalidate_after_write, invalidate_mobile_entity_public_cache
 from ..utils.session import get_basic_user, get_repositories
+from ..services.posting import active_suspension
 
 bp = Blueprint("moderation", __name__)
 HISTORY_FIELDS = "content_type,id,content_id,entity_type,status,created_at,resolved_at,decision_note"
@@ -30,7 +31,9 @@ def my_reports():
     moderator = bool(db.select_one("review_moderators", user_id=uid))
     pending = db.rpc("pending_review_reports", {"p_actor": uid}) if moderator else []
     profiles = db.rpc("pending_profile_reports", {"p_actor": uid}) if moderator else []
-    response = jsonify(pendingProfiles=profiles, reported=reported, removals=removals, canModerate=moderator, pending=pending)
+    account = db.select_one("app_users", id=uid, columns="posting_suspended_until")
+    response = jsonify(postingSuspendedUntil=active_suspension(account or {}), pendingProfiles=profiles,
+                       reported=reported, removals=removals, canModerate=moderator, pending=pending)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 

@@ -4,8 +4,12 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from ..utils.api import get_json_body, get_string_field, json_error, rate_limit
 
 bp = Blueprint("community_rules", __name__)
-RULES_VERSION = "2026-12-11"
+RULES_VERSION = "2026-12-11.2"
 RULES = [
+    {
+        "title": "Reseñas y respuestas",
+        "body": "Filtramos amenazas, ataques personales y spam. Si moderación retira dos publicaciones tuyas en 30 días, se suspende tu permiso de publicar durante 24 horas. Desde la tercera, cada retiro en ese periodo supone 7 días. Puedes consultar las decisiones en Ajustes → Reportes.",
+    },
     {
         "title": "Habla de la música",
         "body": "Cuenta qué te hizo sentir la canción, el álbum o el artista. Puedes discrepar sin insultar, acosar, discriminar ni amenazar a nadie.",
@@ -30,7 +34,7 @@ def has_accepted_rules(user):
 
 
 def rules_required():
-    return json_error("Acepta las normas de la comunidad para publicar una reseña.", 428,
+    return json_error("Acepta las normas de la comunidad para publicar.", 428,
                       code="community_rules_required")
 
 

@@ -7,6 +7,7 @@ import logging
 import hashlib
 
 from .community_rules import has_accepted_rules, rules_required
+from ..services.posting import check_text, posting_failure
 from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
 from ..utils.api import (
     get_json_body,
@@ -136,8 +137,11 @@ def add_comment(entity_type, entity_id):
         review_title = get_string_field(data, "review_title", required=is_review, max_length=REVIEW_TITLE_LIMIT)
         if review_title and not is_review:
             return json_error("Solo las reseñas pueden tener título.", 400)
-        if is_review and not has_accepted_rules(user):
+        if not has_accepted_rules(user):
             return rules_required()
+        rejection = check_text(review_title, comment_text)
+        if rejection:
+            return rejection
 
         entity_obj_id = _resolve_entity_read(entity_type, entity_id)
         if entity_obj_id is None:
@@ -188,7 +192,10 @@ def add_comment(entity_type, entity_id):
 
     except ValidationError:
         raise
-    except Exception:
+    except Exception as error:
+        rejection = posting_failure(error)
+        if rejection:
+            return rejection
         logger.exception("Error al agregar comentario")
         return internal_error("Error al agregar el comentario.")
 
@@ -208,10 +215,18 @@ def update_review_title(entity_type, entity_id, comment_id):
     if not user:
         return json_error("Usuario no encontrado.", 404)
 
+    if not has_accepted_rules(user):
+        return rules_required()
+    rejection = check_text(title)
+    if rejection:
+        return rejection
     try:
         if not repos.comments.set_review_title(comment_id, entity_type, entity_id, user["_id"], title):
             return json_error("Esta reseña no está disponible.", 404)
-    except RequestException:
+    except RequestException as error:
+        rejection = posting_failure(error)
+        if rejection:
+            return rejection
         logger.exception("Error al actualizar el título de una reseña")
         return internal_error("No se pudo guardar el título.")
 
