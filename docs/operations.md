@@ -12,6 +12,39 @@
 - Remote migration timestamps differ from repository filenames (historical MCP application).
   Compare names AND definitions; do not blindly run `db push` or mark unknown migrations applied.
 
+## Isolated recovery check
+
+Run `python -m scripts.rehearse_restore` from this repository as an unprivileged Linux user
+with Python 3.11+ and PostgreSQL 15+ including pgcrypto. Check that `pg_config --bindir`
+points to the matching server tools. CI also runs this check on pull requests.
+
+The script creates two private temporary clusters with Unix sockets and TCP disabled.
+It accepts no connection string, credentials, dump path or other arguments. The fixture
+supplies the three Supabase roles and only the bucket columns used by these migrations.
+
+1. Apply migrations in filename order, inserting a synthetic two-account history before
+   the first catalog migration. Verify 32 references including a rating-only cover,
+   reviews, replies, reactions, favorites, account deletion with rollback, and ranking
+   and activity results under the service role.
+2. Run the database contracts, calculate table fingerprints and the schema hash, dump
+   the database with `pg_dump -Fc`, then stop the source. Verify the archive checksum
+   and restore to a fresh cluster with `pg_restore --single-transaction --exit-on-error`.
+3. Compare schema, grants, row counts and SHA-256 fingerprints for all public and storage
+   tables. Run the same contracts again. Any error fails CI. Temporary files are discarded.
+
+### Remaining checks on a separate Supabase staging project
+
+- Identify the matching backend and frontend commits. Compare migration names and SQL
+  definitions with the destination before making changes. Keep a verified original backup.
+- With an authorized, sanitized copy, measure actual downtime and recovery time. Verify
+  roles, RLS, functions and row counts. Exercise the API with new and returning test users.
+- Restore Storage objects separately. Verify access and hashes for a sample of avatar
+  files and private objects. Database metadata and artwork URLs do not prove that the
+  underlying files are available.
+- Recreate only staging configuration for the web service, Redis, workers and mail.
+  Check readiness, queue processing and recovery alerts. Do not deliver old jobs or mail
+  to real users. Record discrepancies and keep production untouched until resolved.
+
 ## Release order
 
 1. Back up the database; verify backup retention/restore procedure in Supabase Dashboard.

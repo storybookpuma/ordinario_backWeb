@@ -6,6 +6,15 @@ on:
     branches: [main]
 
 jobs:
+  restore:
+    name: Migrations and isolated PostgreSQL restore
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rehearse migration and restore with synthetic data
+        run: python3 -m scripts.rehearse_restore
+
   verify:
     runs-on: ubuntu-latest
     services:
