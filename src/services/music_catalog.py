@@ -6,6 +6,8 @@ from flask import current_app
 from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyClientCredentials
 
+from .catalog_limits import catalog_client, catalog_call, catalog_pages
+
 
 _app_credentials_lock = Lock()
 _app_credentials = None
@@ -100,15 +102,11 @@ def _album_track_payload(track):
 
 def _spotify_album_tracks(sp, album):
     tracks = []
-    page = (album or {}).get("tracks") or {}
-    while page:
+    for page in catalog_pages(sp, (album or {}).get("tracks"), max_pages=10):
         for track in page.get("items", []) or []:
             payload = _album_track_payload(track)
             if payload:
                 tracks.append(payload)
-        if not page.get("next"):
-            break
-        page = sp.next(page)
     return tracks
 
 
@@ -134,14 +132,14 @@ def _resolved_entity(repos, entity_type, entity_id, name, image=None, artist=Non
 
 def _read_market_entity(fetch, entity_id, market):
     if not market:
-        return fetch(entity_id)
+        return catalog_call(fetch, entity_id)
     try:
-        return fetch(entity_id, market=market)
+        return catalog_call(fetch, entity_id, market=market)
     except spotipy.exceptions.SpotifyException as error:
         if error.http_status != 404:
             raise
         # A title outside this market can still supply metadata for existing reviews.
-        row = dict(fetch(entity_id))
+        row = dict(catalog_call(fetch, entity_id))
         row["is_playable"] = False
         return row
 
@@ -157,7 +155,7 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
         return row
 
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout, retries=0, status_retries=0)
+        sp = catalog_client(access_token, timeout=timeout)
         metadata = (row or {}).get("metadata") or {}
 
         if entity_type == "song":
@@ -217,7 +215,7 @@ def resolve_music_entity(repos, entity_type, entity_id, access_token=None, exist
                 persist=persist,
             )
         elif entity_type == "artist":
-            artist = sp.artist(entity_id)
+            artist = catalog_call(sp.artist, entity_id)
             metadata.update({
                 "spotifyId": entity_id,
                 "popularity": artist.get("popularity"),
@@ -248,7 +246,7 @@ def ensure_album_tracks(repos, row, entity_id, access_token, timeout=6, *, persi
     if not access_token:
         return row
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=timeout, retries=0, status_retries=0)
+        sp = catalog_client(access_token, timeout=timeout)
         album = _read_market_entity(sp.album, entity_id, market)
         artists = album.get("artists") or []
         artist_names = [artist.get("name") for artist in artists if artist.get("name")]

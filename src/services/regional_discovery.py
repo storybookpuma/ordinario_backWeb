@@ -11,6 +11,7 @@ from redis.exceptions import RedisError
 from requests import RequestException
 
 from ..utils.session import get_cache
+from .catalog_limits import catalog_client, BACKOFF_KEY as SPOTIFY_HOME_BACKOFF_KEY, catalog_call, retry_seconds
 from .music_catalog import get_spotify_app_token
 from .spotify_home import spotify_album_card, spotify_artist_card
 
@@ -27,8 +28,8 @@ EDITORIAL_ARTISTS = {
         "Alizzz", "Bad Gyal", "Quevedo", "C. Tangana",
     ),
 }
-SPOTIFY_HOME_BACKOFF_KEY = "mobile:home:spotify-app:rate-limit"
 SNAPSHOT_TTL = 900
+REFRESH_AFTER = 600
 RELEASE_WINDOW_DAYS = 42
 
 
@@ -60,7 +61,7 @@ def build_regional_discovery(client, market, selected_names, *, today=None):
         today = datetime.now(timezone.utc).date()
 
     for name in selected_names:
-        result = client.search(q=name, type="artist", market=market, limit=5)
+        result = catalog_call(client.search, q=name, type="artist", market=market, limit=5)
         matches = {
             row["id"]: row for row in (result.get("artists") or {}).get("items") or []
             if row and row.get("id") and _matching_name(row.get("name") or "") == _matching_name(name)
@@ -74,7 +75,7 @@ def build_regional_discovery(client, market, selected_names, *, today=None):
             continue
         artists[artist_id] = {**spotify_artist_card(artist), "fromMarketRelease": True}
 
-        page = client.artist_albums(artist_id, include_groups="album,single", country=market, limit=10)
+        page = catalog_call(client.artist_albums, artist_id, include_groups="album,single", country=market, limit=10)
         for album in (page.get("items") or []):
             if not album or not album.get("id"):
                 continue
@@ -123,7 +124,7 @@ def read_regional_discovery(cache, market):
         return None
 
 
-def refresh_regional_discovery(cache, market):
+def refresh_regional_discovery(cache, market, *, only_due=False):
     """Publish a complete, expiring snapshot, with no persisted Spotify data."""
     acquire = getattr(cache, "acquire_build_lock", None)
     if acquire is None:
@@ -134,21 +135,20 @@ def refresh_regional_discovery(cache, market):
         return {"status": "busy"}
 
     try:
+        if only_due and cache.ttl(key) > SNAPSHOT_TTL - REFRESH_AFTER:
+            return {"status": "fresh_or_deferred"}
         if cache.get(SPOTIFY_HOME_BACKOFF_KEY):
             return {"status": "rate_limited"}
         token = get_spotify_app_token()
         if not token:
             return {"status": "missing_catalog_token"}
-        client = spotipy.Spotify(auth=token, requests_timeout=3, retries=0, status_retries=0)
+        client = catalog_client(token, timeout=3)
         try:
             snapshot = build_regional_discovery(client, market, EDITORIAL_ARTISTS[market])
         except (spotipy.SpotifyException, RequestException) as error:
             if getattr(error, "http_status", None) == 429:
-                try:
-                    retry_after = max(15, int((error.headers or {}).get("Retry-After", 15)))
-                except (TypeError, ValueError):
-                    retry_after = 15
-                cache.set(SPOTIFY_HOME_BACKOFF_KEY, True, ttl=retry_after)
+                if not cache.get(SPOTIFY_HOME_BACKOFF_KEY):
+                    cache.extend_pause(SPOTIFY_HOME_BACKOFF_KEY, retry_seconds(error))
                 return {"status": "rate_limited"}
             logger.warning("Regional discovery refresh could not load catalog (market=%s, status=%s)",
                            market, getattr(error, "http_status", None))
@@ -161,12 +161,37 @@ def refresh_regional_discovery(cache, market):
         release()
 
 
+def refresh_due_market(cache):
+    """Refresh one due market per tick. A broken market cannot starve the next."""
+    if not hasattr(cache, "acquire_build_lock"):
+        return {"status": "redis_required"}
+    if cache.get(SPOTIFY_HOME_BACKOFF_KEY):
+        return {"status": "rate_limited"}
+    due = []
+    for market in EDITORIAL_ARTISTS:
+        remaining = cache.ttl(_snapshot_key(market))
+        if remaining <= SNAPSHOT_TTL - REFRESH_AFTER and not cache.get(f"catalog:retry:{market}"):
+            due.append((remaining, market))
+    if not due:
+        return {"status": "fresh_or_deferred"}
+    if cache.increment("catalog:refresh:tick", ttl=55) != 1:
+        return {"status": "busy"}
+    _, market = min(due)
+    result = refresh_regional_discovery(cache, market, only_due=True)
+    if result["status"] not in {"updated", "fresh_or_deferred", "busy"}:
+        cache.set(f"catalog:retry:{market}", True, ttl=120)
+    return {"market": market, **result}
+
+
 @click.command("refresh-regional-discovery")
-@click.option("--market", type=click.Choice(tuple(EDITORIAL_ARTISTS)), required=True)
+@click.option("--market", type=click.Choice(tuple(EDITORIAL_ARTISTS)))
+@click.option("--due", is_flag=True, help="Refresh at most one missing or aging selection.")
 @with_appcontext
-def refresh_regional_discovery_command(market):
+def refresh_regional_discovery_command(market, due):
     """Update the temporary editorial catalog for one country."""
-    result = refresh_regional_discovery(get_cache(), market)
-    click.echo(f"{market}: " + ", ".join(f"{key}={value}" for key, value in result.items()))
-    if result["status"] not in {"updated", "busy", "rate_limited"}:
+    if bool(market) == due:
+        raise click.UsageError("Specify either --market or --due.")
+    result = refresh_due_market(get_cache()) if due else refresh_regional_discovery(get_cache(), market)
+    click.echo(f"{market or 'due'}: " + ", ".join(f"{key}={value}" for key, value in result.items()))
+    if result["status"] not in {"updated", "busy", "rate_limited", "fresh_or_deferred"}:
         raise click.ClickException("No se pudo actualizar la selección regional.")

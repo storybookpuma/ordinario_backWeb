@@ -1,6 +1,17 @@
 """Build the community ranking from the database and shared catalog only."""
 
 from .music_catalog import looks_like_raw_id
+from ..utils.cache import get_or_build, scoped_key
+
+
+def cached_chart(repos, cache, entity_type, limit):
+    key = scoped_key(cache, f"charts:top_rated:v2:{entity_type}:", str(limit))
+
+    def build():
+        ranked = build_community_ranking(repos, entity_type, limit)
+        return [{k: v for k, v in item.items() if k != "entityType"} for item in ranked], True
+
+    return get_or_build(cache, key, build, ttl=600)
 
 
 def build_community_ranking(repos, entity_type, limit, *, include_unlabeled=True):

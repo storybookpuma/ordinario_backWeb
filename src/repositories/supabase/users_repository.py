@@ -9,6 +9,14 @@ class SupabaseUsersRepository:
     def __init__(self, client):
         self.client = client
 
+    def profile_overlap(self, viewer_id, target_id):
+        return self.client.rpc("songbox_profile_overlap", {
+            "p_viewer": str(viewer_id), "p_target": str(target_id),
+        })
+
+    def badge_progress(self, user_id):
+        return self.client.rpc("songbox_badge_progress", {"p_user_id": str(user_id)})
+
     @staticmethod
     def _is_email(identity):
         return "@" in str(identity)

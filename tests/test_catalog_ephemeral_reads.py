@@ -35,7 +35,7 @@ class EphemeralCatalogReadTests(TestCase):
             "items": [{"id": "album-fixture", "name": "Fixture album", "images": [{"url": "https://example.test/image"}]}],
             "total": 1,
         }
-        with patch("src.services.artist_releases.spotipy.Spotify", return_value=provider):
+        with patch("src.services.catalog_limits.spotipy.Spotify", return_value=provider):
             page = artist_release_page_from_spotify(repos, "artist-fixture", "test-token")
         self.assertEqual(page["releases"][0]["id"], "album-fixture")
         repos.music_entities.upsert.assert_not_called()

@@ -32,6 +32,8 @@ class Config:
     TOKEN_ENCRYPTION_KEY = os.getenv("TOKEN_ENCRYPTION_KEY")
     TOKEN_ENCRYPTION_KEY_PREVIOUS = os.getenv("TOKEN_ENCRYPTION_KEY_PREVIOUS")
     REDIS_URL = os.getenv("REDIS_URL")
+    # Optional local ceiling per app, separate from provider Retry-After.
+    CATALOG_REQUESTS_PER_MINUTE = int(os.getenv("CATALOG_REQUESTS_PER_MINUTE", "0"))
     PASSWORD_RESET_ORIGIN = os.getenv("PASSWORD_RESET_ORIGIN", "")
     SMTP_HOST = os.getenv("SMTP_HOST", "")
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))

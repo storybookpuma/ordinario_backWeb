@@ -36,11 +36,11 @@ def clear_account_views(uid):
     cache = current_app.extensions["cache"]
     invalidate_user_session_caches(cache, user_id=uid)
     cache.delete(f"session_subject:{uid}")
-    for key in (f"premium_dashboard:{uid}", f"premium_taste_profile:{uid}"):
+    for key in (f"premium_dashboard:{uid}", f"premium_taste_profile:{uid}", f"badges:{uid}", f"public-badges:{uid}"):
         cache.delete(key)
     for prefix in ("activity:", "comments:", "charts:", "mobile:home:", "mobile:profile:",
                    "mobile:entity_public:", "entity_state:", "search:v3:profile-candidates:", "taste_wall:",
-                   f"mobile:premium:{MOBILE_CACHE_VERSION}:{uid}:", wrapped_cache_prefix(uid)):
+                   f"mobile:premium:{MOBILE_CACHE_VERSION}:{uid}:", f"badges:{uid}:", wrapped_cache_prefix(uid)):
         cache.delete_prefix(prefix)
 
 

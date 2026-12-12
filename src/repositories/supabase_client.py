@@ -75,6 +75,8 @@ ALLOWED_RPCS = {
     "reconcile_revenuecat_entitlement",
     "rating_summary",
     "top_rated_entities",
+    "songbox_profile_overlap",
+    "songbox_badge_progress",
 }
 
 ALLOWED_FILTER_SUFFIXES = ("_ilike", "_in", "_lt", "_lte", "_gt", "_gte")

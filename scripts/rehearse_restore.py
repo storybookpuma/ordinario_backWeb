@@ -126,6 +126,7 @@ def verified_restore(binaries, workspace):
         ROOT / "tests" / "spotify_privacy.sql",
         ROOT / "tests" / "catalog_activity_links.sql",
         FIXTURES / "verify.sql",
+        FIXTURES / "phase3.sql",
     ]
     backup = workspace / "fixture.dump"
     with LocalPostgres(binaries, workspace / "source").running() as source:

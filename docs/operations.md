@@ -1,5 +1,9 @@
 # Operations and release checklist
 
+See [Phase 3 measurements and operating checks](phase-3.md) for the isolated
+load and failure tests, the two new SQL functions used by profile endpoints,
+and the checks still required on staging.
+
 ## Verified on 2026-10-16
 
 - Supabase project: `urdcalvkgrbwyjwmktmj` (contains existing users; treat as live).
@@ -72,7 +76,7 @@ supplies the three Supabase roles and only the bucket columns used by these migr
 
 ## Spotify queue rollout and rollback
 
-- `songbox-worker` listens only to `spotify`: Spotify sync, taste recomputation, artist refresh and previously queued imports. Leave it running; existing import jobs still run there normally.
+- `songbox-worker` listens to `account-mail` first and `spotify` second. It processes recovery mail and supported short jobs. Keep it running while older jobs drain.
 - `songbox-import-worker` listens only to `spotify-imports`: new history import jobs. The queue name is independent of the private Storage bucket, even if they currently share a name.
 - **Roll out:** provision the dedicated worker first, with the same Redis URL/database and Supabase, Storage, JWT, CORS and token-encryption settings as the current worker. Confirm both workers have live heartbeats and the new one listens only to its new queue. Then deploy the API that routes uploads there. Do not move, discard or duplicate existing jobs. Import status looks up the job UUID in shared Redis and checks job type/ownership regardless of queue.
 - **Rollback:** restore the earlier API routing first (new uploads return to `spotify`). Keep both workers and their credentials until the new import queue's queued, running, deferred and scheduled jobs are drained. Preserve Redis and job TTLs; do not clear either queue or re-enqueue uploaded history blindly. Remove the extra worker only after the drain if rolling back the architecture.

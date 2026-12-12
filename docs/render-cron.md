@@ -30,6 +30,24 @@ Suggested schedule: every 5-10 minutes while traffic is active, otherwise every 
 
 ## Actualizar la selección regional de Inicio
 
+La fase 3 deja disponible este comando para un programador autorizado. Se
+puede ejecutar una vez por minuto en el entorno que tenga acceso al catálogo.
+
+```sh
+flask --app src.app:create_app refresh-regional-discovery --due
+```
+
+Cada ejecución renueva como máximo un país. Se da prioridad a las selecciones
+ausentes y a las que tienen cinco minutos o menos de vigencia. El primer
+arranque necesita dos turnos para cubrir México y España. Redis coordina las
+ejecuciones simultáneas. Si una selección falla, se pospone dos minutos y
+la anterior conserva su vencimiento original. La pausa por cuota se comparte
+con búsqueda, fichas y portadas. El comando manual por país sigue disponible.
+
+No se instaló una tarea programada en Render. Antes de habilitarla, verifica
+la autorización del proveedor, el presupuesto de consultas y el destino Redis.
+El [informe de fase 3](phase-3.md) incluye el chequeo de vencimientos.
+
 El comando prepara un documento temporal por mercado. En la vista previa el
 Redis es local. Para una eventual publicación, autoriza primero el caso de uso
 de Spotify y elige un proceso con las credenciales de la API y el Redis de su

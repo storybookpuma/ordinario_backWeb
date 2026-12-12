@@ -172,7 +172,7 @@ class ScalabilityTests(unittest.TestCase):
     def test_music_search_caches_spotify_fallback_per_account(self):
         app_module = importlib.import_module("src.app")
         repos = MagicMock()
-        repos.users.find_session_by_identity.side_effect = lambda user_id: {"_id": user_id}
+        repos.users.find_basic_by_identity.side_effect = lambda user_id: {"_id": user_id}
         repos.music_entities.search.return_value = []
         app = app_module.create_app({"TESTING": True, "REDIS_URL": None}, repos=repos)
         client = app.test_client()
@@ -192,6 +192,7 @@ class ScalabilityTests(unittest.TestCase):
             self.assertEqual(client.get(route, headers=bob).json["results"][0]["id"], "bob")
             self.assertEqual(client.get(route, headers=alice).json["results"][0]["id"], "alice")
             self.assertEqual(spotify.call_count, 2)
+            repos.users.find_session_by_identity.assert_not_called()
 
         repos.music_entities.search.return_value = [{"spotify_id": "catalog", "name": "Catalog track"}]
         with patch.object(search, "spotify_search_results") as spotify:

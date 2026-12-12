@@ -1,5 +1,6 @@
 import importlib
 import io
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -143,10 +144,15 @@ class AuditRouteTests(unittest.TestCase):
             error = self.client.get(route, headers=self.headers)
             self.assertEqual(error.status_code, 503)
             self.assertEqual(error.json["code"], "catalog_entity_unavailable")
-            for _ in range(2):
-                response = self.client.get(route, headers=self.headers)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json["album"]["name"], "Recovered Album")
+            self.assertEqual(error.headers["Retry-After"], "15")
+            self.assertEqual(self.client.get(route, headers=self.headers).status_code, 503)
+            provider.album.assert_called_once()
+            with patch("src.utils.cache.time") as clock:
+                clock.time.return_value = time.time() + 16
+                for _ in range(2):
+                    response = self.client.get(route, headers=self.headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json["album"]["name"], "Recovered Album")
             self.assertEqual(provider.album.call_count, 2)
 
     def test_market_unavailable_track_keeps_detail_and_review_count_per_market(self):

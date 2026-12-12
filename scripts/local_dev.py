@@ -271,8 +271,9 @@ def run_dev(host, *, check_only):
         }
         new_workers = [
             start_child(stack, [sys.executable, "-m", "scripts.local_dev", service], cwd=BACKEND)
-            for queue, service in ((SPOTIFY_SHORT_QUEUE, "worker"), (SPOTIFY_IMPORT_QUEUE, "import-worker"))
-            if queue not in active_queues
+            for queues, service in (({"account-mail", SPOTIFY_SHORT_QUEUE}, "worker"),
+                                    ({SPOTIFY_IMPORT_QUEUE}, "import-worker"))
+            if not queues.issubset(active_queues)
         ]
 
         if expo_ready:
@@ -332,8 +333,8 @@ def main():
         command = [sys.executable, "-m", "flask", "--app", "src.app:create_app", "run", "--host", host, "--port", str(port)]
     else:
         rq_cli = Path(sys.executable).with_name("rq")
-        queue_name = SPOTIFY_IMPORT_QUEUE if args.service == "import-worker" else SPOTIFY_SHORT_QUEUE
-        command = [sys.executable, str(rq_cli), "worker", "--with-scheduler", "--url", env["REDIS_URL"], queue_name]
+        queues = [SPOTIFY_IMPORT_QUEUE] if args.service == "import-worker" else ["account-mail", SPOTIFY_SHORT_QUEUE]
+        command = [sys.executable, str(rq_cli), "worker", "--with-scheduler", "--url", env["REDIS_URL"], *queues]
     os.execve(sys.executable, command, env)
 
 

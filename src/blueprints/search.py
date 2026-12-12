@@ -4,9 +4,10 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from ..services.search import CatalogSearchUnavailable, normalize_search_query, search_catalog, search_profiles
-from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
+from ..services.catalog_limits import remaining_pause
+from ..utils.api import get_int_arg, internal_error, json_error, rate_limit, retry_error
 from ..utils.catalog_market import get_catalog_market
-from ..utils.session import get_cache, get_repositories, get_session_user
+from ..utils.session import get_basic_user, get_cache, get_repositories, get_session_user
 
 bp = Blueprint("search", __name__)
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def unified_search():
     try:
         repos = get_repositories()
         cache = get_cache()
-        current_user = get_session_user(repos)
+        current_user = get_session_user(repos) if search_type == "profile" else get_basic_user(repos)
         if not current_user:
             return jsonify({"message": "Usuario no encontrado."}), 404
 
@@ -52,7 +53,8 @@ def unified_search():
             )
         return search_response(payload)
     except CatalogSearchUnavailable:
-        return json_error("No pudimos consultar el catálogo. Inténtalo de nuevo.", 503, code="catalog_unavailable")
+        return retry_error("No pudimos consultar el catálogo. Inténtalo de nuevo.",
+                           "catalog_unavailable", remaining_pause(cache) or 3)
     except Exception:
         logger.exception("Error al buscar")
         return internal_error("Error al buscar.")

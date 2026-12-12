@@ -20,7 +20,10 @@ from ..utils.api import (
 )
 from ..serializers import serialize_public_comment
 from ..spotify_integration import spotify_personal_features_enabled
-from ..utils.cache import invalidate_after_write, invalidate_user_home_caches, invalidate_mobile_entity_public_cache
+from ..utils.cache import (
+    invalidate_after_write, invalidate_groups, invalidate_mobile_entity_public_cache,
+    invalidate_user_home_caches, scoped_key,
+)
 from ..utils.session import profile_hidden
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 
@@ -50,18 +53,19 @@ def _resolve_entity_read(entity_type, entity_id):
     return entity_id
 
 
-def _get_author_ratings(repos, entity_type, entity_id):
-    ratings = repos.ratings.list_for_entity(entity_type, entity_id)
-    return {str(r["userId"]): r["rating"] for r in ratings}
+def _get_author_ratings(repos, entity_type, entity_id, page):
+    if entity_type == "profile" or not page:
+        return {}
+    authors = {str(item["user_id"]) for item in page}
+    return repos.ratings.for_authors(entity_type, entity_id, authors)
 
 
 def _invalidate_comment_side_effect_caches(user_id):
     cache = current_app.extensions.get("cache")
     if not cache:
         return
-    cache.delete_prefix("activity:")
+    invalidate_groups(cache, "activity:", f"taste_wall:{user_id}:")
     invalidate_user_home_caches(cache, user_id)
-    cache.delete_prefix(f"taste_wall:{user_id}:")
 
 
 def _blocked_cache_key(blocked_user_ids):
@@ -75,7 +79,7 @@ def _comments_cache_prefix(entity_type, entity_id):
 def _invalidate_comments_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache:
-        cache.delete_prefix(_comments_cache_prefix(entity_type, entity_id))
+        invalidate_groups(cache, _comments_cache_prefix(entity_type, entity_id))
 
 
 def _invalidate_comment_count_cache(entity_type, entity_id):
@@ -305,7 +309,8 @@ def get_comments(entity_type, entity_id):
         block_key = _blocked_cache_key(blocked_user_ids)
         skip = (page - 1) * limit
         cache = current_app.extensions.get("cache")
-        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}v2:user:{current_user['_id']}:blocked:{block_key}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}"
+        cache_key = scoped_key(cache, _comments_cache_prefix(entity_type, entity_obj_id),
+                               f"v2:user:{current_user['_id']}:blocked:{block_key}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}")
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
             log_perf("comments_list", duration_ms=elapsed_ms(started), cache_hit=True, entity_type=entity_type)
@@ -326,7 +331,7 @@ def get_comments(entity_type, entity_id):
                 current_app.logger.error("Error al procesar un comentario")
                 return internal_error("Error al procesar un comentario.")
 
-        author_ratings = _get_author_ratings(repos, entity_type, entity_id)
+        author_ratings = _get_author_ratings(repos, entity_type, entity_id, comments)
         for comment in comments:
             uid = str(comment.get("user_id", ""))
             comment["author_rating"] = author_ratings.get(uid, 0)
@@ -418,7 +423,8 @@ def get_replies(entity_type, entity_id, comment_id):
         except (ValueError, OverflowError):
             return json_error("Cursor inválido.", 400, code="invalid_cursor")
         block_key = _blocked_cache_key(blocked_user_ids)
-        cache_key = f"{_comments_cache_prefix(entity_type, entity_obj_id)}v2:replies:{comment_id}:cursor:{cursor or 'first'}:limit:{limit}:user:{current_user['_id']}:blocked:{block_key}"
+        cache_key = scoped_key(cache, _comments_cache_prefix(entity_type, entity_obj_id),
+                               f"v2:replies:{comment_id}:cursor:{cursor or 'first'}:limit:{limit}:user:{current_user['_id']}:blocked:{block_key}")
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
             return jsonify(cached), 200
@@ -434,7 +440,7 @@ def get_replies(entity_type, entity_id, comment_id):
             except Exception:
                 current_app.logger.error("Error al procesar reply")
 
-        author_ratings = _get_author_ratings(repos, entity_type, entity_id)
+        author_ratings = _get_author_ratings(repos, entity_type, entity_id, replies)
         for reply in replies:
             uid = str(reply.get("user_id", ""))
             reply["author_rating"] = author_ratings.get(uid, 0)

@@ -4,6 +4,7 @@ import spotipy
 
 from requests import RequestException
 
+from .catalog_limits import catalog_client, catalog_call, retry_seconds
 from .music_catalog import spotify_image
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def _new_albums(client, market):
     retry_after = None
     for offset in range(0, SEARCH_PAGE_SIZE * SEARCH_PAGES, SEARCH_PAGE_SIZE):
         try:
-            payload = client.search(q="tag:new", type="album", limit=SEARCH_PAGE_SIZE, offset=offset, market=market)
+            payload = catalog_call(client.search, q="tag:new", type="album", limit=SEARCH_PAGE_SIZE, offset=offset, market=market)
             page = payload.get("albums") or {}
             for album in page.get("items") or []:
                 if album and album.get("id"):
@@ -52,10 +53,7 @@ def _new_albums(client, market):
             status = "partial" if albums else "unavailable"
             http_status = getattr(error, "http_status", None)
             if http_status == 429:
-                try:
-                    retry_after = max(15, int((error.headers or {}).get("Retry-After", 15)))
-                except (TypeError, ValueError):
-                    retry_after = 15
+                retry_after = retry_seconds(error)
             logger.warning("Spotify release search failed (status=%s)", http_status)
             break
     return {"albums": list(albums.values()), "releaseStatus": status, "_retryAfter": retry_after}
@@ -110,7 +108,7 @@ def fetch_spotify_home(token, *, signed_in, market="MX", include_releases=True):
     if not token:
         return {"releaseStatus": "unavailable"} if include_releases else {}
 
-    client = spotipy.Spotify(auth=token, requests_timeout=3, retries=0, status_retries=0)
+    client = catalog_client(token, timeout=3)
     payload = _new_albums(client, market=None if signed_in else market) if include_releases else {}
     if not signed_in:
         return payload

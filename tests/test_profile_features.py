@@ -82,6 +82,26 @@ class FakeUsersRepository:
     def find_by_id(self, user_id):
         return next((user for user in self.users.values() if user["_id"] == user_id), None)
 
+    def find_basic_by_id(self, user_id):
+        return self.find_by_id(user_id)
+
+    def profile_overlap(self, viewer_id, target_id):
+        assert (viewer_id, target_id) == ("me", "target")
+        return {
+            "sharedCount": 1, "totalCompared": 3,
+            "sharedItems": self.find_by_id(target_id)["favorites"][:1],
+            "artistOverlap": 3, "artistPool": 3,
+            "topSharedArtists": [{"name": "SZA", "count": 3}],
+            "sharedRatingsCount": 0, "averageDiff": None, "closestRatings": [],
+        }
+
+    def badge_progress(self, user_id):
+        assert user_id == "me"
+        return {
+            "albums": 13, "songs": 21, "night": 0, "months": 3, "favorites": 2,
+            "artists": 4, "following": 0, "ratingCount": 34, "average": 293 / 34, "accountDays": 1,
+        }
+
     def find_by_identity(self, identity):
         if "@" in str(identity):
             return self.find_by_email(identity)
@@ -170,7 +190,10 @@ class ProfileFeatureTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
-        self.assertGreater(payload["score"], 0)
+        self.assertEqual(payload["score"], 43)
+        self.assertEqual(payload["tasteLabel"], "Some overlap")
+        self.assertNotIn("artistPool", payload)
+        self.assertNotIn("averageDiff", payload)
         self.assertEqual(payload["sharedCount"], 1)
         self.assertEqual(payload["sharedItems"][0]["name"], "SZA")
 

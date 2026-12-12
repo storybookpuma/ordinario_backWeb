@@ -4,11 +4,14 @@ class SupabaseFavoritesRepository:
     def __init__(self, client):
         self.client = client
 
-    def list_for_user(self, user):
+    def list_for_user(self, user, *, limit=None):
         if not user:
             return []
 
-        rows = self.client.select(self.table, user_id=user["_id"], order="created_at.desc")
+        rows = self.client.select(
+            self.table, user_id=user["_id"], columns="entity_type,entity_id,name,image,artist",
+            order="created_at.desc,id.desc", limit=limit,
+        )
         return [self._to_app_favorite(row) for row in rows]
 
     def count_for_user(self, user_id):

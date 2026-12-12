@@ -28,7 +28,12 @@ class SupabaseCommentsRepository:
         row = self.client.insert_one(self.comments_table, payload)
         if not row:
             return None
-        return self._to_app_comments([row])[0]
+        # The route already resolved the author. At insertion the new comment
+        # has no reactions, so do not fetch the user and the reaction list again.
+        return self._serialize(row, {
+            "username": comment["username"],
+            "profile_picture": comment.get("user_photo", ""),
+        }, [])
 
     def find_by_id(self, comment_id):
         row = self.client.select_one(self.comments_table, id=str(comment_id))
@@ -172,8 +177,12 @@ class SupabaseCommentsRepository:
 
         user_ids = sorted({str(comment["user_id"]) for comment in comments if comment.get("user_id")})
         comment_ids = sorted({str(comment["id"]) for comment in comments if comment.get("id")})
-        users = self.client.select(self.users_table, id_in=",".join(user_ids)) if user_ids else []
-        reactions = self.client.select(self.reactions_table, comment_id_in=",".join(comment_ids)) if comment_ids else []
+        users = self.client.select(
+            self.users_table, columns="id,username,profile_picture", id_in=",".join(user_ids),
+        ) if user_ids else []
+        reactions = self.client.select(
+            self.reactions_table, columns="comment_id,user_id,reaction", comment_id_in=",".join(comment_ids),
+        ) if comment_ids else []
         users_by_id = {str(user["id"]): user for user in users}
         liked_by_by_comment = {}
         for reaction in reactions:
@@ -185,24 +194,26 @@ class SupabaseCommentsRepository:
         for comment in comments:
             user = users_by_id.get(str(comment.get("user_id")))
             liked_by = liked_by_by_comment.get(str(comment.get("id")), [])
-            result.append({
-                "_id": comment["id"],
-                "entity_type": comment["entity_type"],
-                "entity_id": comment["entity_id"],
-                "user_id": comment["user_id"],
-                "username": user.get("username", "") if user else "",
-                "user_photo": user.get("profile_picture", "") if user else "",
-                "user_email": user.get("email", "") if user else "",
-                "comment_text": comment["comment_text"],
-                "review_title": comment.get("review_title"),
-                "name": comment.get("name"),
-                "image": comment.get("image"),
-                "artist": comment.get("artist"),
-                "timestamp": self._parse_timestamp(comment["created_at"]),
-                "likes": len(liked_by),
-                "liked_by": liked_by,
-            })
+            result.append(self._serialize(comment, user, liked_by))
         return result
+
+    def _serialize(self, comment, user, liked_by):
+        return {
+            "_id": comment["id"],
+            "entity_type": comment["entity_type"],
+            "entity_id": comment["entity_id"],
+            "user_id": comment["user_id"],
+            "username": user.get("username", "") if user else "",
+            "user_photo": user.get("profile_picture", "") if user else "",
+            "comment_text": comment["comment_text"],
+            "review_title": comment.get("review_title"),
+            "name": comment.get("name"),
+            "image": comment.get("image"),
+            "artist": comment.get("artist"),
+            "timestamp": self._parse_timestamp(comment["created_at"]),
+            "likes": len(liked_by),
+            "liked_by": liked_by,
+        }
 
     def _parse_timestamp(self, value):
         if isinstance(value, datetime):

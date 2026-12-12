@@ -9,6 +9,7 @@ from flask_jwt_extended import jwt_required
 
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
 from ..utils.perf import elapsed_ms, log_perf, now_ms
+from ..utils.cache import scoped_key
 from ..utils.session import get_cache, get_repositories, get_session_user
 
 bp = Blueprint("activity", __name__)
@@ -127,7 +128,7 @@ def activity_feed():
         # Pages are already filtered by SQL when cached. Only requests with identical
         # follow and block sets, limit, and canonical cursor may share the payload.
         digest = hashlib.sha256(json.dumps([user_ids, blocked, limit, anchor]).encode()).hexdigest()
-        cache_key = f"activity:v3:{digest}"
+        cache_key = scoped_key(cache, "activity:", f"v3:{digest}")
         payload = cache.get(cache_key) if cache else None
         cache_hit = payload is not None
         if payload is None:

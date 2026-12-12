@@ -6,7 +6,10 @@ import logging
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
 from ..services.monthly_wrapped import wrapped_cache_prefix
 from ..spotify_integration import spotify_personal_features_enabled
-from ..utils.cache import entity_state_cache_key, invalidate_after_write, invalidate_user_home_caches, invalidate_user_profile_caches
+from ..utils.cache import (
+    entity_state_cache_key, invalidate_after_write, invalidate_groups,
+    invalidate_user_home_caches, invalidate_user_profile_caches,
+)
 from ..utils.jobs import create_queue, enqueue_job, stable_job_id
 
 logger = logging.getLogger(__name__)
@@ -26,13 +29,11 @@ def _invalidate_profile_caches(user_id, entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if not cache:
         return
-    cache.delete_prefix(wrapped_cache_prefix(user_id))
+    invalidate_groups(cache, wrapped_cache_prefix(user_id), f"taste_wall:{user_id}:", "activity:")
     cache.delete(_favorites_cache_key(user_id))
-    cache.delete_prefix(f"taste_wall:{user_id}:")
     invalidate_user_home_caches(cache, user_id)
     invalidate_user_profile_caches(cache, user_id)
     cache.delete(entity_state_cache_key(user_id, entity_type, entity_id))
-    cache.delete_prefix("activity:")
     cache.delete(f"profile_details:{user_id}")
 
 

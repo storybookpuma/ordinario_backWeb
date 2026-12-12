@@ -7,6 +7,7 @@ import spotipy
 from redis.exceptions import RedisError
 from requests import RequestException
 
+from .catalog_limits import catalog_client, catalog_call
 from .music_catalog import get_spotify_app_token, spotify_image
 
 logger = logging.getLogger(__name__)
@@ -48,11 +49,11 @@ def remember_catalog_cards(cache, market, kind, cards):
 
 def _from_provider(client, market, kind, entity_id):
     if kind == "artist":
-        row = client.artist(entity_id)
+        row = catalog_call(client.artist, entity_id)
     elif kind == "album":
-        row = client.album(entity_id, market=market)
+        row = catalog_call(client.album, entity_id, market=market)
     else:
-        row = client.track(entity_id, market=market)
+        row = catalog_call(client.track, entity_id, market=market)
     images = (row.get("album") or {}).get("images") if kind == "song" else row.get("images")
     artists = [artist["name"] for artist in row.get("artists") or [] if artist.get("name")]
     return _display_fields({"name": row.get("name"), "image": spotify_image(images), "artists": artists})
@@ -76,7 +77,7 @@ def _fill_cold_cards(cache, market, pending):
         token = get_spotify_app_token()
         if not token:
             return found
-        client = spotipy.Spotify(auth=token, requests_timeout=2, retries=0, status_retries=0)
+        client = catalog_client(token, timeout=2)
         for kind, entity_id in unresolved[:PROVIDER_BUDGET]:
             key = _key(market, kind, entity_id)
             try:

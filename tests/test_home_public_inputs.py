@@ -29,6 +29,18 @@ class HomePublicInputsTests(unittest.TestCase):
         with self.app.test_client() as test_client:
             return test_client.get("/mobile/home", headers=auth)
 
+    def test_public_overlay_enriches_only_displayed_types(self):
+        self.app.config["SPOTIFY_PERSONAL_FEATURES"] = False
+        self.repos.music_signals.list_for_user.return_value = [
+            {"entity_type": kind, "entity_id": kind+"1", "source":"songbox", "signal_type":"rating"}
+            for kind in ("song","album","artist")
+        ]
+        with self.app.app_context():
+            payload = home._build_personal_home_overlay(self.repos, {"_id":"user"}, 1)
+        self.repos.music_signals.list_for_user.assert_called_once_with("user", limit=350,source="songbox")
+        self.assertEqual([c.args[0] for c in self.repos.music_entities.find_many.call_args_list], ["album","artist"])
+        self.assertEqual(payload["recentlyListened"],[])
+
     def test_distinct_accounts_share_only_db_catalog_and_ranking_not_listening_or_activity(self):
         def live(token, *, signed_in, **_):
             if not signed_in:

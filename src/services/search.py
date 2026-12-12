@@ -7,6 +7,7 @@ from redis.exceptions import RedisError
 from ..serializers import serialize_public_profile
 from ..spotify_integration import get_valid_spotify_token
 from .catalog_cards import remember_catalog_cards
+from .catalog_limits import catalog_client, catalog_call
 from .music_catalog import get_spotify_app_token
 
 
@@ -67,12 +68,12 @@ def spotify_search_results(search_type, query, limit, access_token, *, offset=0,
     if not access_token or offset > 1000:
         return []
     spotify_type = {"song": "track", "album": "album", "artist": "artist"}[search_type]
-    sp = spotipy.Spotify(auth=access_token, requests_timeout=3, retries=0, status_retries=0)
+    sp = catalog_client(access_token, timeout=3)
     items = []
     while len(items) < limit and offset <= 1000:
         page_size = min(10, limit - len(items))
         market_options = {"market": market} if market else {}
-        results = sp.search(q=query, type=spotify_type, limit=page_size, offset=offset, **market_options)
+        results = catalog_call(sp.search, q=query, type=spotify_type, limit=page_size, offset=offset, **market_options)
         page = results.get(f"{spotify_type}s") or {}
         page_items = page.get("items") or []
         items.extend(page_items)
@@ -255,7 +256,7 @@ def search_catalog(repos, cache, search_type, query, limit, offset, *, user_id, 
                 spotify_results = []
                 cacheable = False
         except (spotipy.exceptions.SpotifyException, RequestException, CatalogSearchUnavailable):
-            logger.warning("Spotify search unavailable; serving local results", exc_info=True)
+            logger.info("event=catalog_fallback route=search local_count=%d", len(results))
             spotify_results = []
             cacheable = False
 

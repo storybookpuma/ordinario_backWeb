@@ -73,7 +73,7 @@ class HomeCacheCoalescingTests(unittest.TestCase):
     def test_contender_can_fall_back_without_overwriting_owner_cache(self):
         cache = RedisCache(os.environ["REDIS_TEST_URL"], key_prefix=f"home-lease-{uuid.uuid4().hex}")
         app = self.make_app(cache)
-        key = mobile_home_cache_key("alice")
+        key = mobile_home_cache_key("alice", cache=cache)
         release = cache.acquire_build_lock(key, wait_seconds=0, lease_seconds=10)
         self.assertIsNotNone(release)
         try:

@@ -1,5 +1,13 @@
 # Scripts
 
+## Isolated API and load checks
+
+Run `python -m scripts.loadtest.checks` for large profiles, queue-independent
+readiness checks and provider errors. Run `python -m scripts.loadtest` for
+shared reads, or append `--varied` for distinct queries and tracks.
+Both commands create their own temporary PostgreSQL, Redis and loopback HTTP
+services. See [phase 3](../docs/phase-3.md) for prerequisites and interpretation.
+
 ## Isolated recovery check
 
 Run `python -m scripts.rehearse_restore` from `backend/` on Linux with PostgreSQL 15+

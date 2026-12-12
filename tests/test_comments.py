@@ -172,12 +172,12 @@ class FakeRatingsRepository:
     def find_user_rating(self, entity_type, entity_id, user_id):
         return self.ratings.get((entity_type, str(entity_id), str(user_id)))
 
-    def list_for_entity(self, entity_type, entity_id):
-        return [
-            {"userId": uid, "rating": r["rating"]}
+    def for_authors(self, entity_type, entity_id, author_ids):
+        return {
+            uid: r["rating"]
             for (et, eid, uid), r in self.ratings.items()
-            if et == entity_type and eid == str(entity_id)
-        ]
+            if et == entity_type and eid == str(entity_id) and uid in author_ids
+        }
 
 
 class FakeNotificationsRepository:

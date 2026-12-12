@@ -248,6 +248,13 @@ def _build_personal_home_overlay(repos, user, seed):
         current_app.logger.debug("Home music signal overlay failed", exc_info=True)
         signals = []
 
+    if not personal_enabled:
+        # The public overlay only uses albums and artists. SongBox ratings
+        # and favorites are never plays. Keep the same 350-event window.
+        signals = [
+            signal for signal in signals
+            if (signal.get("entity_type") or signal.get("entityType")) in ("artist", "album")
+        ]
     signal_cards = _cards_from_signals(repos, signals)
     core_cards = [_profile_item_card(item) for item in (profile.get("core_taste_items") or [])]
     unrated_cards = [_profile_item_card(item, "song") for item in ((profile.get("skip_listen_contrast") or {}).get("unratedObsessions") or [])]
@@ -420,8 +427,8 @@ def _shared_app_home(cache, fetch, *, market):
         data = fetch()
         status = data.get("releaseStatus")
         try:
-            if data.get("_retryAfter"):
-                cache.set(cooldown_key, True, ttl=data["_retryAfter"])
+            if data.get("_retryAfter") and not cache.get(cooldown_key):
+                cache.extend_pause(cooldown_key, data["_retryAfter"])
             if status or data.get("albums"):
                 cache.set(key, data, ttl=120 if status == "available" else 15)
         except RedisError:
@@ -535,7 +542,7 @@ def mobile_home():
         return jsonify({"message": "Usuario no encontrado."}), 404
     cache = get_cache()
     market = get_catalog_market()
-    cache_key = mobile_home_cache_key(user["_id"], market)
+    cache_key = mobile_home_cache_key(user["_id"], market, cache=cache)
     if not spotify_personal_features_enabled():
         cache_key += ":catalog"
     release = None

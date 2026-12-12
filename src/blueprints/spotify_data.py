@@ -15,7 +15,7 @@ from ..spotify_integration import get_valid_spotify_token, spotify_personal_feat
 from ..utils.timestamp_cursor import parse_timestamp_cursor
 from ..services.taste_wall import build_taste_wall_payload
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
-from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches
+from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches, scoped_key
 from ..utils.jobs import SPOTIFY_IMPORT_QUEUE, create_queue, enqueue_job, fetch_job
 from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
@@ -696,7 +696,7 @@ def taste_wall():
     except (ValueError, OverflowError):
         return json_error("Cursor inválido.", 400, code="invalid_cursor")
     cache = current_app.extensions.get("cache")
-    cache_key = f"taste_wall:{user['_id']}:v2:{limit}:cursor:{cursor or 'first'}"
+    cache_key = scoped_key(cache, f"taste_wall:{user['_id']}:", f"v2:{limit}:cursor:{cursor or 'first'}")
     cached = cache.get(cache_key) if cache else None
     if cached is not None:
         log_perf("taste_wall", duration_ms=elapsed_ms(started), cache_hit=True)

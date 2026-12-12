@@ -25,6 +25,12 @@ def json_error(message, status_code=400, *, code=None, errors=None, **details):
     return jsonify(payload), status_code
 
 
+def retry_error(message, code, seconds, status=503):
+    response, status = json_error(message, status, code=code)
+    response.headers["Retry-After"] = str(max(1, int(seconds)))
+    return response, status
+
+
 def internal_error(message="Error interno del servidor."):
     return json_error(message, 500, code="internal_error")
 
@@ -87,7 +93,8 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
                     current_app.logger.warning("Distributed rate limit unavailable; falling back to local bucket", exc_info=True)
                 else:
                     if count > limit:
-                        return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
+                        remaining = cache.ttl(cache_key) if hasattr(cache, "ttl") else window_seconds
+                        return retry_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", "rate_limited", remaining, 429)
                     return fn(*args, **kwargs)
 
             if current_app.config.get("IS_PRODUCTION"):
@@ -104,7 +111,8 @@ def rate_limit(limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS):
 
                 if len(bucket) >= limit:
                     _RATE_LIMIT_BUCKETS[key] = bucket
-                    return json_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", 429, code="rate_limited")
+                    remaining = window_seconds - int(now - bucket[0])
+                    return retry_error("Demasiadas solicitudes. Intenta de nuevo en unos segundos.", "rate_limited", remaining, 429)
 
                 bucket.append(now)
                 _RATE_LIMIT_BUCKETS[key] = bucket

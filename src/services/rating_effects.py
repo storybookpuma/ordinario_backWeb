@@ -11,6 +11,7 @@ from ..spotify_integration import spotify_personal_features_enabled
 from ..utils.cache import (
     entity_state_cache_key,
     invalidate_after_write,
+    invalidate_groups,
     invalidate_user_home_caches,
     invalidate_user_profile_caches,
     invalidate_mobile_entity_public_cache,
@@ -30,10 +31,9 @@ def _invalidate_rating_caches(cache, entity_type, entity_id, user_id):
         lambda: cache.delete(entity_state_cache_key(user_id, entity_type, entity_id)),
         *([lambda: invalidate_home_public_ranking(cache)] if entity_type == "song" else []),
         # These aggregate views can depend on multiple entities/viewers.
-        lambda: cache.delete_prefix(f"charts:top_rated:v2:{entity_type}:"),
-        lambda: cache.delete_prefix("activity:"),
-        lambda: cache.delete_prefix(wrapped_cache_prefix(user_id)),
-        lambda: cache.delete_prefix(f"taste_wall:{user_id}:"),
+        lambda: invalidate_groups(cache, f"charts:top_rated:v2:{entity_type}:", "activity:",
+                                  f"comments:{entity_type}:{entity_id}:",
+                                  wrapped_cache_prefix(user_id), f"taste_wall:{user_id}:"),
         lambda: invalidate_user_home_caches(cache, user_id),
         lambda: invalidate_user_profile_caches(cache, user_id),
     )

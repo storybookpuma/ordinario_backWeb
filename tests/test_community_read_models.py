@@ -50,12 +50,15 @@ class CommunityReadModelTests(unittest.TestCase):
         self.repos.users.find_by_id.return_value = profile
         self.repos.users.find_by_username.return_value = profile
         self.repos.users.social_counts_for.return_value = {"followers": 430, "following": 1500}
-        self.repos.favorites.list_for_user.return_value = [{"entityId": str(i)} for i in range(25)]
+        self.repos.favorites.list_for_user.side_effect = lambda user, limit=None: [
+            {"entityId": str(i)} for i in range(25)
+        ][:limit]
         self.repos.favorites.count_for_user.return_value = 1030
         self.repos.users.find_many_by_ids.return_value = []
         self.repos.music_signals.recent_for_user_cursor.return_value = []
         expected = {"followers": 430, "following": 1500, "favorites": 1030}
         public = self.client.get("/public_profile/example")
+        self.repos.favorites.list_for_user.assert_called_once_with(profile, limit=24)
         details = self.client.get("/profile_details?profile_id=viewer", headers=self.headers)
         own = self.client.get("/mobile/profile/me", headers=self.headers)
         self.assertEqual((public.status_code, details.status_code, own.status_code), (200, 200, 200))

@@ -1,9 +1,9 @@
 from datetime import datetime, timedelta, timezone
 
-import spotipy
 from flask import current_app
 
 from ..utils.jobs import create_queue, enqueue_job, stable_job_id
+from .catalog_limits import catalog_client, catalog_call, catalog_pages
 from .music_catalog import is_displayable_card, spotify_image
 
 
@@ -56,11 +56,11 @@ def _upsert_release_cards(repos, artist_id, releases, limit=20):
 
 def artist_release_page_from_spotify(repos, artist_id, access_token, release_type="albums", limit=30, offset=0, *, market=None):
     if not access_token:
-        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
+        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0, "unavailable": True}
     album_type = "single" if release_type == "singles" else "album"
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=6)
-        page = sp.artist_albums(artist_id, album_type=album_type, limit=limit, offset=offset, **({"country": market} if market else {}))
+        sp = catalog_client(access_token, timeout=3)
+        page = catalog_call(sp.artist_albums, artist_id, album_type=album_type, limit=limit, offset=offset, **({"country": market} if market else {}))
         releases = []
         seen = set()
         for album in page.get("items", []) or []:
@@ -85,13 +85,14 @@ def artist_release_page_from_spotify(repos, artist_id, access_token, release_typ
         }
     except Exception:
         current_app.logger.debug("Artist release page failed for %s", artist_id, exc_info=True)
-        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0}
+        return {"releases": [], "nextOffset": None, "hasMore": False, "total": 0, "unavailable": True}
 
 
 def _artist_release_preview_from_spotify(repos, artist_id, access_token, per_type=8, *, market=None):
     albums_page = artist_release_page_from_spotify(repos, artist_id, access_token, "albums", limit=per_type, offset=0, market=market)
     singles_page = artist_release_page_from_spotify(repos, artist_id, access_token, "singles", limit=per_type, offset=0, market=market)
     return {
+        "unavailable": bool(albums_page.get("unavailable") or singles_page.get("unavailable")),
         "albums": albums_page["releases"][:per_type],
         "singles": singles_page["releases"][:per_type],
         "albumCount": albums_page.get("total", len(albums_page["releases"])),
@@ -196,11 +197,11 @@ def artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
     if not access_token:
         return [], []
     try:
-        sp = spotipy.Spotify(auth=access_token, requests_timeout=6)
-        page = sp.artist_albums(artist_id, album_type="album,single", limit=50)
+        sp = catalog_client(access_token, timeout=3)
+        page = catalog_call(sp.artist_albums, artist_id, album_type="album,single", limit=50)
         releases = []
         seen = set()
-        while page and len(releases) < max_items:
+        for page in catalog_pages(sp, page, max_pages=8):
             for album in page.get("items", []) or []:
                 card = _spotify_release_card(album)
                 if not card.get("id") or not is_displayable_card(card):
@@ -218,7 +219,6 @@ def artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
                     break
             if not page.get("next") or len(releases) >= max_items:
                 break
-            page = sp.next(page)
 
         if current_app.config.get("SPOTIFY_PERSONAL_FEATURES", True):
             _upsert_release_cards(repos, artist_id, releases, limit=60)

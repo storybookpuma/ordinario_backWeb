@@ -61,9 +61,14 @@ class SupabaseRatingsRepository:
             "ratingDistribution": distribution,
         }
 
-    def list_for_entity(self, entity_type, entity_id):
-        rows = self.client.select(self.table, entity_type=entity_type, entity_id=entity_id)
-        return [self._to_app_rating(row) for row in rows]
+    def for_authors(self, entity_type, entity_id, author_ids):
+        if not author_ids:
+            return {}
+        rows = self.client.select(
+            self.table, columns="user_id,rating", entity_type=entity_type, entity_id=entity_id,
+            user_id_in=",".join(sorted(author_ids)),
+        )
+        return {str(row["user_id"]): row["rating"] for row in rows}
 
     def rated_entity_ids(self, entity_type, entity_ids, user_id):
         if not entity_ids:

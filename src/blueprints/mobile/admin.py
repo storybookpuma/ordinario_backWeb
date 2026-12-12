@@ -7,6 +7,7 @@ from ...services.music_catalog import get_spotify_app_token, is_incomplete_entit
 from ...spotify_integration import spotify_personal_features_enabled
 from ...utils.api import internal_error, json_error, rate_limit
 from ...utils.cache import invalidate_mobile_entity_public_cache, mobile_home_cache_key
+from ...utils.catalog_market import get_catalog_market
 from ...utils.jobs import create_queue, enqueue_job, stable_job_id
 from .home import build_mobile_home
 from ...utils.session import get_cache, get_repositories
@@ -139,15 +140,18 @@ def mobile_prewarm():
     warmed = 0
     failed = 0
 
+    market = get_catalog_market()
     for user in users:
         try:
-            cache_key = mobile_home_cache_key(user["_id"])
+            cache_key = mobile_home_cache_key(user["_id"], market, cache=cache)
+            if not spotify_personal_features_enabled():
+                cache_key += ":catalog"
             if cache and cache.get(cache_key) is not None:
                 warmed += 1
                 continue
             payload, ttl = build_mobile_home(repos, user, user["_id"])
             if cache:
-                cache.set(cache_key, payload, ttl=ttl)
+                cache.set(cache_key, {**payload, "_catalogMarket": market}, ttl=ttl)
             warmed += 1
         except Exception:
             failed += 1

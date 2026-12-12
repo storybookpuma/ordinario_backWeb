@@ -8,7 +8,6 @@ from marshmallow import Schema, fields, ValidationError
 from dotenv import load_dotenv
 from redis.exceptions import RedisError
 from urllib.parse import urlencode
-from collections import Counter
 import uuid
 import hashlib
 import hmac
@@ -18,15 +17,20 @@ load_dotenv()
 
 from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri, get_valid_spotify_token, spotify_personal_features_enabled
 from .repositories.factory import create_repositories
-from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit
+from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit, retry_error
 from .utils.perf import now_ms, elapsed_ms, log_perf
-from .utils.cache import create_cache, invalidate_spotify_view_caches, invalidate_user_session_caches
-from .utils.session import get_session_user, profile_hidden
+from .utils.cache import (
+    CacheBuildBusy, RedisCache, create_cache, invalidate_spotify_view_caches,
+    invalidate_user_session_caches, scoped_key,
+)
+from .utils.session import get_basic_user, get_session_user, profile_hidden
 from .spotify_integration import parse_personal_features
 from .utils.catalog_market import get_catalog_market
 from .services.catalog_cards import enrich_saved_favorites
-from .services.community_ranking import build_community_ranking
+from .services.community_ranking import cached_chart
+from .services.operations import dependency_status, operations_check
 from .services.profile_counts import build_profile_counts
+from .services.profile_metrics import compatibility_payload, unlocked_badges
 from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
 from .serializers import serialize_current_user, serialize_public_profile
 from .security import encrypt_token
@@ -90,19 +94,6 @@ def create_spotify_exchange_code(user_id, verifier_hash):
     return code
 
 
-def parse_timestamp(value):
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        return value
-    if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    return None
-
-
 def get_user_favorites(user):
     if not user:
         return []
@@ -143,12 +134,20 @@ def check_if_token_revoked(jwt_header, jwt_payload):
         if current_app.config["IS_PRODUCTION"]:
             raise RuntimeError("JWT revocation store is unavailable")
         return False
-    if cache.get(f"jwt:blocklist:{jti}") is not None:
-        return True
-    # On a cold cache, validate the subject against the account store as well.
     identity = jwt_payload["sub"]
+    revoked = f"jwt:blocklist:{jti}"
     key = f"session_subject:{identity}"
-    since = cache.get(key)
+    # Read both on every request, in the same Redis round trip. A missing
+    # subject is still resolved against the account store below.
+    if isinstance(cache, RedisCache):
+        auth_state = cache.get_many([revoked, key])
+        if auth_state.get(revoked) is not None:
+            return True
+        since = auth_state.get(key)
+    else:
+        if cache.get(revoked) is not None:
+            return True
+        since = cache.get(key)
     if since is None:
         store = repositories.users
         since = store.session_subject_since(identity) if hasattr(type(store), "session_subject_since") else 0
@@ -160,7 +159,10 @@ def check_if_token_revoked(jwt_header, jwt_payload):
 
 def assign_request_id():
     g.auth_started_at = datetime.now(timezone.utc).timestamp()
-    g.request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    try:
+        g.request_id = str(uuid.UUID(request.headers.get("X-Request-ID", "")))
+    except ValueError:
+        g.request_id = str(uuid.uuid4())
     g.request_started_at = now_ms()
     g.supabase_calls = 0
     g.supabase_duration_ms = 0.0
@@ -172,11 +174,15 @@ def add_request_id_header(response):
         response.headers["Cache-Control"] = "private, no-store"
     response.headers["X-Request-ID"] = getattr(g, "request_id", "")
     duration = elapsed_ms(getattr(g, "request_started_at", now_ms()))
+    route = request.url_rule.rule if request.url_rule else "unmatched"
     if getattr(g, "supabase_calls", 0):
-        log_perf("supabase_http", request_id=g.request_id, path=request.path,
+        log_perf("supabase_http", request_id=g.request_id, path=route,
                  calls=g.supabase_calls, duration_ms=round(g.supabase_duration_ms, 1))
-    if request.path.startswith(("/mobile", "/search", "/notifications", "/social")):
-        log_perf("http_request", duration_ms=duration, method=request.method, path=request.path, status=response.status_code)
+    log_perf("http_request", request_id=g.get("request_id"), duration_ms=duration, method=request.method,
+             path=route, status=response.status_code, calls=g.get("supabase_calls", 0))
+    if response.status_code >= 500 or duration >= 1500:
+        logger.warning("event=http_alert path=%s status=%d duration_ms=%s request_id=%s",
+                       route, response.status_code, duration, g.get("request_id"))
     return response
 
 
@@ -248,23 +254,7 @@ def healthz():
 
 @core.route('/readyz', methods=['GET'])
 def readyz():
-    dependencies = {"database": "ok", "redis": "not_configured"}
-    try:
-        users_repository.client.select("app_users", limit=1, columns="id")
-    except Exception:
-        logger.exception("Database readiness check failed")
-        dependencies["database"] = "unavailable"
-
-    if current_app.config["REDIS_URL"] or current_app.config["IS_PRODUCTION"]:
-        try:
-            cache = current_app.extensions["cache"]
-            if not hasattr(cache, "client") or not cache.client.ping():
-                raise RuntimeError("Distributed cache is unavailable")
-            dependencies["redis"] = "ok"
-        except Exception:
-            logger.exception("Redis readiness check failed")
-            dependencies["redis"] = "unavailable"
-
+    dependencies = dependency_status()
     if "unavailable" in dependencies.values():
         return json_error("El servicio no está listo.", 503, code="not_ready", dependencies=dependencies)
 
@@ -751,10 +741,10 @@ def public_profile(username):
         if not user or profile_hidden(repositories, user["_id"]):
             return jsonify({"message": "Perfil no encontrado"}), 404
 
-        favorites = get_user_favorites(user)
+        favorites = favorites_repository.list_for_user(user, limit=24)
         profile_data = serialize_public_profile(user)
         profile_data["favorites"] = enrich_saved_favorites(
-            favorites[:24], repositories, current_app.extensions["cache"], get_catalog_market(),
+            favorites, repositories, current_app.extensions["cache"], get_catalog_market(),
         )
         profile_data["counts"] = build_profile_counts(repositories, user["_id"])
         return jsonify(profile_data), 200
@@ -772,111 +762,14 @@ def profile_compatibility():
         return jsonify({"message": "Se requiere profile_id"}), 400
 
     try:
-        current_user = users_repository.find_by_identity(get_jwt_identity())
-        target_user = users_repository.find_by_id(profile_id)
-        if not current_user or not target_user or profile_hidden(repositories, profile_id):
+        current_user = get_basic_user(repositories)
+        target_user = users_repository.find_basic_by_id(profile_id)
+        if not current_user or not target_user or profile_hidden(repositories, target_user["_id"]):
             return jsonify({"message": "Perfil no encontrado"}), 404
 
-        current_favorites = get_user_favorites(current_user)
-        target_favorites = get_user_favorites(target_user)
-
-        current_by_key = {favorite_key(item): item for item in current_favorites if item.get("entityId")}
-        target_by_key = {favorite_key(item): item for item in target_favorites if item.get("entityId")}
-        shared_keys = set(current_by_key.keys()) & set(target_by_key.keys())
-        union_count = len(set(current_by_key.keys()) | set(target_by_key.keys()))
-
-        current_artists = Counter()
-        target_artists = Counter()
-        for bucket, favorites in ((current_artists, current_favorites), (target_artists, target_favorites)):
-            for item in favorites:
-                if item.get("entityType") == "artist" and item.get("name"):
-                    bucket[item["name"]] += 2
-                if item.get("artist"):
-                    for artist in [part.strip() for part in item["artist"].split(",") if part.strip()]:
-                        bucket[artist] += 1
-
-        shared_artist_names = set(current_artists.keys()) & set(target_artists.keys())
-        shared_artist_weight = sum(min(current_artists[name], target_artists[name]) for name in shared_artist_names)
-        artist_pool = sum((current_artists | target_artists).values()) or 1
-        item_score = (len(shared_keys) / union_count) if union_count else 0
-        artist_score = shared_artist_weight / artist_pool
-        # Ratings similarity
-        current_ratings = repositories.ratings.client.select("ratings", user_id=str(current_user["_id"]), limit=1000)
-        target_ratings = repositories.ratings.client.select("ratings", user_id=str(target_user["_id"]), limit=1000)
-
-        def normalize_rating(row):
-            return {
-                "entityType": row.get("entity_type") or row.get("entityType"),
-                "entityId": row.get("entity_id") or row.get("entityId"),
-                "rating": float(row.get("rating") or 0),
-                "name": row.get("name"),
-                "image": row.get("image"),
-                "artist": row.get("artist"),
-            }
-
-        current_ratings_norm = [normalize_rating(r) for r in current_ratings]
-        target_ratings_norm = [normalize_rating(r) for r in target_ratings]
-
-        current_rating_by_key = {f"{r['entityType']}:{r['entityId']}": r for r in current_ratings_norm if r.get("entityId")}
-        target_rating_by_key = {f"{r['entityType']}:{r['entityId']}": r for r in target_ratings_norm if r.get("entityId")}
-        shared_rating_keys = set(current_rating_by_key.keys()) & set(target_rating_by_key.keys())
-
-        rating_similarity = 0
-        closest_ratings = []
-        if shared_rating_keys:
-            diffs = []
-            for key in shared_rating_keys:
-                cr = current_rating_by_key[key]
-                tr = target_rating_by_key[key]
-                diff = abs(cr["rating"] - tr["rating"])
-                diffs.append(diff)
-                closest_ratings.append({
-                    "entityType": cr["entityType"],
-                    "entityId": cr["entityId"],
-                    "name": cr.get("name") or tr.get("name"),
-                    "image": cr.get("image") or tr.get("image"),
-                    "artist": cr.get("artist") or tr.get("artist"),
-                    "yourRating": cr["rating"],
-                    "theirRating": tr["rating"],
-                    "diff": diff,
-                })
-            avg_diff = sum(diffs) / len(diffs)
-            # max possible diff is 9 (1 vs 10), normalize to 0-1 where 0 diff = 1.0
-            rating_similarity = max(0, 1 - (avg_diff / 9))
-            closest_ratings = sorted(closest_ratings, key=lambda x: x["diff"])[:5]
-
-        # Weighted score: 55% favorites, 25% artists, 20% ratings
-        score = round((item_score * 0.55 + artist_score * 0.25 + rating_similarity * 0.20) * 100)
-        if str(current_user["_id"]) == str(target_user["_id"]):
-            score = 100
-
-        def get_taste_label(s):
-            if s >= 80:
-                return "Soulmate"
-            if s >= 60:
-                return "Strong match"
-            if s >= 40:
-                return "Some overlap"
-            if s >= 20:
-                return "Different lanes"
-            return "Polar opposites"
-
-        shared_items = [target_by_key[key] for key in list(shared_keys)[:8]]
-        top_shared_artists = sorted(
-            [{"name": name, "count": min(current_artists[name], target_artists[name])} for name in shared_artist_names],
-            key=lambda item: (-item["count"], item["name"]),
-        )[:5]
-
-        return jsonify({
-            "score": score,
-            "sharedCount": len(shared_keys),
-            "totalCompared": union_count,
-            "sharedItems": shared_items,
-            "topSharedArtists": top_shared_artists,
-            "tasteLabel": get_taste_label(score),
-            "sharedRatingsCount": len(shared_rating_keys),
-            "closestRatings": closest_ratings[:5],
-        }), 200
+        viewer, target = str(current_user["_id"]), str(target_user["_id"])
+        metrics = users_repository.profile_overlap(viewer, target)
+        return jsonify(compatibility_payload(metrics, same_user=viewer == target)), 200
     except Exception:
         logger.exception("Error al calcular compatibilidad")
         return internal_error("Error al calcular compatibilidad musical.")
@@ -947,13 +840,8 @@ def top_rated_charts():
         return json_error("Tipo de entidad inválido.", 400, code="invalid_entity_type")
 
     cache = current_app.extensions["cache"]
-    cache_key = f"charts:top_rated:v2:{entity_type}:{limit}"
     try:
-        results = cache.get(cache_key)
-        if results is None:
-            ranking = build_community_ranking(repositories, entity_type, limit)
-            results = [{key: value for key, value in item.items() if key != "entityType"} for item in ranking]
-            cache.set(cache_key, results, ttl=600)
+        results = cached_chart(repositories, cache, entity_type, limit)
         if not spotify_personal_features_enabled():
             cards = enrich_saved_favorites(
                 [{**item, "entityType": entity_type} for item in results],
@@ -962,6 +850,8 @@ def top_rated_charts():
             results = [{key: value for key, value in card.items() if key != "entityType"} for card in cards]
         return jsonify({"entityType": entity_type, "items": results}), 200
 
+    except CacheBuildBusy:
+        return retry_error("El ranking se está actualizando.", "ranking_busy", 1)
     except Exception:
         logger.exception("Error al obtener charts")
         return json_error("El ranking no está disponible por el momento.", 503, code="ranking_unavailable")
@@ -989,7 +879,7 @@ def monthly_wrapped():
 
     user_id = str(current_user["_id"])
     cache = current_app.extensions["cache"]
-    cache_key = f"{wrapped_cache_prefix(user_id)}{start:%Y-%m}"
+    cache_key = scoped_key(cache, wrapped_cache_prefix(user_id), f"{start:%Y-%m}")
     cached = cache.get(cache_key)
     if cached is not None:
         return jsonify(cached), 200
@@ -1007,95 +897,23 @@ def monthly_wrapped():
 @jwt_required()
 @rate_limit(30)
 def user_badges():
-    current_user = get_session_user(repositories)
+    current_user = get_basic_user(repositories)
     if not current_user:
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     user_id = str(current_user["_id"])
-    cache_key = f"badges:{user_id}" if spotify_personal_features_enabled() else f"public-badges:{user_id}"
-    cached = current_app.extensions["cache"].get(cache_key)
+    personal = spotify_personal_features_enabled()
+    cache = current_app.extensions["cache"]
+    cache_key = scoped_key(cache, f"badges:{user_id}:", "personal" if personal else "public")
+    cached = cache.get(cache_key)
     if cached is not None:
         return jsonify({"badges": cached}), 200
 
     try:
-        rating_rows = repositories.ratings.client.select("ratings", user_id=user_id, limit=1000)
-        favorite_rows = repositories.favorites.client.select("favorites", user_id=user_id, limit=1000)
-
-        def normalize_rating(row):
-            return {
-                "rating": float(row.get("rating") or 0),
-                "entityType": row.get("entity_type") or row.get("entityType"),
-                "artist": row.get("artist"),
-                "timestamp": parse_timestamp(row.get("created_at") or row.get("timestamp")),
-            }
-
-        ratings = [normalize_rating(r) for r in rating_rows]
-        favorites = favorite_rows
-        following = current_user.get("following", []) or []
-
-        album_ratings = [r for r in ratings if r.get("entityType") == "album"]
-        song_ratings = [r for r in ratings if r.get("entityType") == "song"]
-        rating_values = [r["rating"] for r in ratings if r["rating"]]
-        avg_rating = sum(rating_values) / len(rating_values) if rating_values else 0
-
-        unique_artists = set()
-        for r in ratings:
-            if r.get("artist"):
-                for a in [part.strip() for part in r["artist"].split(",") if part.strip()]:
-                    unique_artists.add(a)
-
-        night_ratings = [r for r in ratings if r.get("timestamp") and 0 <= r["timestamp"].hour < 5]
-
-        months_with_activity = set()
-        for r in ratings:
-            if r.get("timestamp"):
-                months_with_activity.add((r["timestamp"].year, r["timestamp"].month))
-
-        user_created = parse_timestamp(current_user.get("created_at"))
-        account_age_days = (datetime.now(timezone.utc) - user_created).days if user_created else 0
-        latest_import = (repositories.spotify_import_batches.latest_completed_for_user(user_id)
-                         if spotify_personal_features_enabled() else None)
-        import_summary = (latest_import or {}).get("summary") or {}
-        imported_plays = int(import_summary.get("processedPlays") or 0)
-        imported_hours = float(import_summary.get("totalHours") or 0)
-        imported_years = import_summary.get("topYears") or []
-        active_import_years = int(import_summary.get("activeYears") or len(imported_years) or 0)
-        top_imported_year_hours = max([float(year.get("hours") or 0) for year in imported_years] or [0])
-
-        badges = []
-
-        def add_badge(bid, name, description, icon, rarity, condition):
-            if condition:
-                badges.append({"id": bid, "name": name, "description": description, "icon": icon, "unlocked": True, "rarity": rarity})
-
-        add_badge("album_hunter", "Album Hunter", "Rated 10+ albums", "headphones", "common", len(album_ratings) >= 10)
-        add_badge("song_critic", "Song Critic", "Rated 20+ songs", "music", "common", len(song_ratings) >= 20)
-        add_badge("explorer", "Explorer", "Discovered 20+ unique artists", "globe", "common", len(unique_artists) >= 20)
-        add_badge("collector", "Collector", "Saved 20+ favorites", "heart", "common", len(favorites) >= 20)
-        add_badge("night_owl", "Night Owl", "Rated music after midnight", "moon-o", "uncommon", len(night_ratings) >= 5)
-        add_badge("harsh_critic", "Harsh Critic", "Average rating below 4.0", "frown-o", "rare", avg_rating > 0 and avg_rating < 4.0 and len(rating_values) >= 10)
-        add_badge("generous_rater", "Generous Rater", "Average rating above 8.5", "smile-o", "rare", avg_rating > 8.5 and len(rating_values) >= 10)
-        add_badge("social_butterfly", "Social Butterfly", "Following 10+ users", "users", "common", len(following) >= 10)
-        add_badge("consistent", "Consistent", "Active in 3+ different months", "calendar", "uncommon", len(months_with_activity) >= 3)
-        add_badge("veteran", "Veteran", "6+ months on SongBox", "star", "epic", account_age_days >= 180)
-        add_badge("deep_diver", "Deep Diver", "Rated 50+ albums", "folder-open", "rare", len(album_ratings) >= 50)
-        add_badge("track_archivist", "Track Archivist", "Rated 100+ songs", "list-ol", "rare", len(song_ratings) >= 100)
-        add_badge("taste_nomad", "Taste Nomad", "Discovered 75+ unique artists", "map-o", "rare", len(unique_artists) >= 75)
-        add_badge("circle_maker", "Circle Maker", "Following 25+ listeners", "group", "rare", len(following) >= 25)
-        add_badge("canon_builder", "Canon Builder", "Saved 100+ favorites", "bookmark", "epic", len(favorites) >= 100)
-        add_badge("midnight_curator", "Midnight Curator", "Rated 25+ tracks after midnight", "moon-o", "epic", len(night_ratings) >= 25)
-        add_badge("golden_ear", "Golden Ear", "Average rating above 8.7 across 30+ ratings", "diamond", "epic", avg_rating > 8.7 and len(rating_values) >= 30)
-        add_badge("hard_to_please", "Hard To Please", "Average rating below 4.0 across 30+ ratings", "bolt", "epic", avg_rating > 0 and avg_rating < 4.0 and len(rating_values) >= 30)
-        add_badge("seasoned_listener", "Seasoned Listener", "Active in 6+ different months", "calendar-check-o", "epic", len(months_with_activity) >= 6)
-        add_badge("founding_listener", "Founding Listener", "1+ year on SongBox", "flag", "epic", account_age_days >= 365)
-        add_badge("archive_keeper", "Archive Keeper", "Imported Spotify listening history", "archive", "epic", bool(latest_import))
-        add_badge("era_mapper", "Era Mapper", "Spotify archive spans 5+ strong listening years", "line-chart", "epic", active_import_years >= 5)
-        add_badge("the_archivist", "The Archivist", "Imported 5,000+ Spotify plays", "database", "legendary", imported_plays >= 5000)
-        add_badge("time_capsule", "Time Capsule", "Spotify archive contains 1,000+ listening hours", "clock-o", "legendary", imported_hours >= 1000)
-        add_badge("single_year_saga", "Single-Year Saga", "One archive year has 250+ listening hours", "trophy", "legendary", top_imported_year_hours >= 250)
-        add_badge("taste_oracle", "Taste Oracle", "200+ ratings, 100+ favorites, and 6 active months", "magic", "legendary", len(rating_values) >= 200 and len(favorites) >= 100 and len(months_with_activity) >= 6)
-
-        current_app.extensions["cache"].set(cache_key, badges, ttl=300)
+        progress = users_repository.badge_progress(user_id)
+        latest_import = repositories.spotify_import_batches.latest_completed_for_user(user_id) if personal else None
+        badges = unlocked_badges(progress, latest_import)
+        cache.set(cache_key, badges, ttl=300)
         return jsonify({"badges": badges}), 200
     except Exception:
         logger.exception("Error al obtener badges")
@@ -1173,6 +991,7 @@ def create_app(config=None, *, repos=None, cache=None):
         application.register_blueprint(blueprint)
     from .services.regional_discovery import refresh_regional_discovery_command
     application.cli.add_command(refresh_regional_discovery_command)
+    application.cli.add_command(operations_check)
     return application
 
 

@@ -7,6 +7,7 @@ from ..utils.api import get_json_body, get_string_field, get_int_arg, validate_e
 from ..services.taste_profile import safe_recompute_taste_profile
 from .community_rules import has_accepted_rules, rules_required
 from ..services.posting import check_text, posting_failure
+from ..utils.cache import invalidate_groups
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("reviews", __name__)
@@ -90,7 +91,7 @@ def create_review():
         )
         cache = current_app.extensions.get("cache")
         if cache:
-            cache.delete_prefix(f"taste_wall:{user['_id']}:")
+            invalidate_groups(cache, f"taste_wall:{user['_id']}:")
         safe_recompute_taste_profile(repos, user, logger)
         return jsonify({"review": _serialize_review(review, user)}), 201
 
