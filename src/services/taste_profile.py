@@ -2,6 +2,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 
+from flask import has_app_context
+
+from ..spotify_integration import spotify_personal_features_enabled
+
+
 _EMPTY_TIME = datetime.min.replace(tzinfo=timezone.utc)
 _ENTITY_TYPES = {"song", "album", "artist"}
 _STATE_COLUMNS = "id,entity_type,entity_id,name,artist,created_at"
@@ -262,6 +267,8 @@ def build_insights(historical_artists, current_artists, unrated_obsessions, core
 
 
 def recompute_taste_profile(repos, user):
+    if has_app_context() and not spotify_personal_features_enabled():
+        return None
     profile = build_taste_profile(repos, user)
     saved = repos.taste_profiles.upsert_for_user(user["_id"], profile)
     repos.users.update_by_id(user["_id"], {"$set": {"last_taste_profile_computed_at": profile["computed_at"]}})

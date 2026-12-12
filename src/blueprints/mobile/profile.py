@@ -5,7 +5,6 @@ from flask import current_app, jsonify
 from flask_jwt_extended import jwt_required
 
 from ...services.catalog_cards import enrich_saved_favorites
-from ...services.entitlements import is_plus_user
 from ...spotify_integration import spotify_personal_features_enabled
 from ...services.profile_counts import build_profile_counts
 from ...services.taste_wall import build_taste_wall_payload
@@ -109,8 +108,6 @@ def mobile_premium_insights():
     user = get_basic_user(repos)
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    if not is_plus_user(user):
-        return jsonify({"isPlus": False, "message": "Plus requerido."}), 403
 
     cache = get_cache()
     cache_key = f"mobile:premium:{MOBILE_CACHE_VERSION}:{user['_id']}:insights"
@@ -123,7 +120,6 @@ def mobile_premium_insights():
         summary = (latest_import or {}).get("summary") or {}
         profile = repos.taste_profiles.get_for_user(user["_id"])
         payload = {
-            "isPlus": True,
             "hasImport": bool(latest_import),
             "latestImport": latest_import,
             "summary": summary,

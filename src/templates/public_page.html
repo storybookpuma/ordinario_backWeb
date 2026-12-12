@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="es-MX">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ pages[page][1] }} · SongBox</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='public-pages.css') }}">
+</head>
+<body>
+  <header>
+    <div class="brand"><span aria-hidden="true"></span>SongBox</div>
+    <nav aria-label="Información de SongBox">
+      {% for key, labels in pages.items() %}
+      <a href="{{ url_for('.' ~ key) }}" {% if key == page %}aria-current="page"{% endif %}>{{ labels[0] }}</a>
+      {% endfor %}
+    </nav>
+  </header>
+  <main>
+    <h1>{{ pages[page][1] }}</h1>
+    {% if page in ('privacy', 'terms') %}
+    <p class="date">Actualización del 11 de diciembre de 2026{% if not operator %} · Borrador{% endif %}</p>
+    {% if operator %}<p>Responsable de SongBox · {{ operator }}</p>{% endif %}
+    {% endif %}
+    {% if page == 'privacy' %}
+    <p class="intro">Tu perfil y tus reseñas pueden verse en público. Tu correo de acceso y tus solicitudes de soporte son privados.</p>
+    <h2>Cuenta y actividad</h2>
+    <p>Usamos tu correo, nombre de usuario y una huella criptográfica de tu contraseña para identificarte y recuperar el acceso. Si eliges una foto, la guardamos para mostrarla en tu perfil.</p>
+    <p>Guardamos favoritos, calificaciones, reseñas, respuestas, reacciones y relaciones entre cuentas para mostrar tu colección, calcular rankings y generar actividad. Tu nombre, foto, favoritos, valoraciones y publicaciones pueden aparecer en perfiles compartidos, incluso ante visitas sin cuenta.</p>
+    <h2>Seguridad y soporte</h2>
+    <p>Registramos bloqueos, reportes, decisiones de moderación, suspensiones y la fecha y versión de las normas aceptadas. Usamos datos técnicos como la dirección IP para limitar solicitudes abusivas. Al contactar a soporte guardamos tu correo, motivo y mensaje para atender el caso.</p>
+    <h2>Catálogo y proveedores</h2>
+    <p>Enviamos búsquedas e información del mercado seleccionado al proveedor del catálogo, como Spotify. Al cargar portadas, el servidor de imágenes puede recibir tu dirección IP. Supabase proporciona almacenamiento y base de datos. El servicio de correo procesa tu dirección para recuperar la cuenta. Si activamos el diagnóstico de fallos, Sentry puede recibir datos técnicos del dispositivo y del error.</p>
+    <p>La versión pública consulta el catálogo musical de Spotify sin solicitar acceso a tu cuenta ni a tus escuchas. Al abrir un enlace externo se aplica la <a href="https://www.spotify.com/legal/privacy-policy/">política de privacidad de Spotify</a>.</p>
+    <p>Si conectaste Spotify en una versión anterior, en Ajustes puedes desvincularlo. Se eliminan las credenciales, el perfil sincronizado, las señales de escucha de la API y el perfil de gustos derivado. En Privacidad y datos puedes borrar por separado el historial que importaste desde un archivo. Ambas acciones conservan tus reseñas, calificaciones y favoritos de SongBox.</p>
+    <p>Las nuevas ventas de Plus están pausadas. Para gestionar o restaurar compras anteriores, la tienda y RevenueCat pueden procesar el identificador de tu cuenta de SongBox y el estado de la suscripción. Desvincular Spotify no cancela tu suscripción.</p>
+    <h2>Conservación y eliminación</h2>
+    <p>Conservamos tu perfil y tu actividad mientras mantengas la cuenta o hasta que elimines el contenido correspondiente. Al <a href="{{ url_for('account_deletion.deletion_form') }}">eliminar tu cuenta</a> se retiran el perfil y sus publicaciones. La limpieza de archivos puede requerir reintentos. Las solicitudes de soporte se guardan por separado y puedes solicitar su eliminación con tu folio.</p>
+    <p>La app guarda la sesión, preferencias, borradores y datos en caché en el dispositivo. Estas páginas usan una cookie de sesión para proteger formularios y confirmar solicitudes. Estas páginas no incorporan cookies publicitarias ni de seguimiento de terceros.</p>
+    <h2>Control sobre tus datos</h2>
+    <p>Para solicitar acceso, corrección, eliminación u oposición al uso de tus datos, elige «Privacidad y datos personales» en <a href="{{ url_for('.support') }}#contacto">soporte</a>. Podemos pedirte que verifiques tu identidad.</p>
+    {% elif page == 'terms' %}
+    <p class="intro">SongBox te permite descubrir música, guardar favoritos, calificar obras y publicar reseñas.</p>
+    <h2>Tu cuenta</h2>
+    <p>Usa un correo al que tengas acceso, protege tu contraseña y avísanos si pierdes el control de tu cuenta. Evita suplantar identidades y manipular votos o rankings.</p>
+    <h2>Lo que compartes</h2>
+    <p>Conservas los derechos sobre el contenido que creas. Al publicarlo permites que SongBox lo almacene y muestre para ofrecer el servicio, incluidos el perfil público y la actividad de la comunidad. Comparte solo material que tengas derecho a usar.</p>
+    <h2>Convivencia y moderación</h2>
+    <p>Antes de publicar reseñas o respuestas debes aceptar las <a href="{{ url_for('.guidelines') }}">normas de la comunidad</a>. Podemos filtrar publicaciones, retirar contenido y suspender el permiso de publicar por reincidencia. Consulta el motivo en Ajustes → Reportes. Para pedir una revisión, <a href="{{ url_for('.support') }}#contacto">contacta con soporte</a>.</p>
+    <h2>Música y servicios externos</h2>
+    <p>Las portadas, marcas y grabaciones pertenecen a sus titulares. La disponibilidad del catálogo varía según el país y el proveedor. Los enlaces externos se rigen por las condiciones del servicio de destino.</p>
+    <h2>Uso de Spotify y sus contenidos</h2>
+    <p>SongBox es responsable de su aplicación. Spotify no es responsable de SongBox. No hacemos promesas en nombre de Spotify. En la medida que permita la ley, excluimos las garantías implícitas de comercialización, adecuación a un propósito concreto y ausencia de infracción respecto de la plataforma, los servicios y el contenido de Spotify.</p>
+    <p>No se permite modificar la plataforma, el servicio o los contenidos de Spotify ni crear obras derivadas de ellos. Salvo en los casos que la ley permita expresamente, tampoco se permite descompilarlos, desensamblarlos, aplicar ingeniería inversa ni intentar reconstruir su código fuente. Spotify es tercero beneficiario de este acuerdo y puede exigir su cumplimiento directamente. Se mantienen tus derechos irrenunciables como consumidor.</p>
+    <h2>Compras anteriores</h2>
+    <p>SongBox ha suspendido las nuevas ventas de Plus en esta versión. Puedes restaurar compras anteriores en Ajustes si la tienda está disponible. Para cancelar una renovación, utiliza la tienda donde te suscribiste.</p>
+    <h2>Cerrar la cuenta</h2>
+    <p>Puedes <a href="{{ url_for('account_deletion.deletion_form') }}">eliminar tu cuenta</a> en la web o desde Ajustes. Si tienes una suscripción, gestiona la renovación con la tienda donde la contrataste. Consulta cómo tratamos tus datos en la <a href="{{ url_for('.privacy') }}">política de privacidad</a>.</p>
+    {% elif page == 'guidelines' %}
+    {% for rule in rules %}<h2>{{ rule.title }}</h2><p>{{ rule.body }}</p>{% endfor %}
+    <p><a href="{{ url_for('.support') }}#contacto">Solicitar revisión de una decisión</a></p>
+    {% else %}
+    {% if receipt %}
+    <section class="panel" role="status"><h2>Solicitud registrada</h2><p>Guarda tu folio para dar seguimiento.</p><strong>{{ receipt }}</strong></section>
+    {% endif %}
+    {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <p class="intro">Encuentra una respuesta o <a href="#contacto">envía una solicitud</a> sin iniciar sesión.</p>
+    <section class="panel" aria-label="Preguntas frecuentes">
+      <details><summary>¿Cómo recupero mi contraseña?</summary><p>En la pantalla de inicio de sesión, toca «¿Olvidaste tu contraseña?» y escribe tu correo. Revisa también la carpeta de spam. El enlace dura 30 minutos y funciona una sola vez.</p></details>
+      <details><summary>¿Cómo reporto contenido o un perfil?</summary><p>Abre el menú de la publicación o del perfil y elige reportar. Consulta la decisión en Ajustes → Reportes. Puedes gestionar los bloqueos desde Ajustes → Usuarios bloqueados.</p></details>
+      <details><summary>¿Cómo solicito una revisión?</summary><p>Elige «Revisar una decisión de moderación» en el formulario e incluye la fecha, la referencia que aparece en Reportes y el motivo de tu solicitud.</p></details>
+      <details><summary>¿Cómo elimino mi cuenta?</summary><p>Desde Ajustes o en la <a href="{{ url_for('account_deletion.deletion_form') }}">página de eliminación</a>. Para confirmar necesitarás tu correo y contraseña.</p></details>
+    </section>
+    <h2 id="contacto">Contactar con soporte</h2>
+    {% if contact %}<p>También puedes escribir a <a href="mailto:{{ contact }}">{{ contact }}</a>.</p>{% endif %}
+    {% if not config.IS_PRODUCTION %}<p>Entorno de pruebas. Las solicitudes se guardan localmente.</p>{% endif %}
+    <form method="post" action="{{ url_for('.submit_support') }}">
+      <input type="hidden" name="csrf" value="{{ token }}">
+      <label>Correo de contacto<input type="email" autocomplete="email" name="email" required maxlength="254" value="{{ request.form.get('email', '') }}"></label>
+      <label>Motivo<select name="topic" required>
+        <option value="">Selecciona un motivo</option>
+        {% for value, label in topics.items() %}<option value="{{ value }}" {% if request.form.get('topic') == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select></label>
+      <label>Mensaje<textarea rows="5" name="message" required maxlength="2000" aria-describedby="hint">{{ request.form.get('message', '') }}</textarea></label>
+      <small id="hint">Máximo 2000 caracteres. Evita incluir contraseñas o códigos. Consulta cómo tratamos tu solicitud en <a href="{{ url_for('.privacy') }}">Privacidad</a>.</small>
+      <button>Enviar solicitud</button>
+    </form>
+    {% endif %}
+  </main>
+  <footer><a href="{{ url_for('.support') }}#contacto">Contactar con soporte</a><a href="{{ url_for('account_deletion.deletion_form') }}">Eliminar cuenta</a></footer>
+</body>
+</html>

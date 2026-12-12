@@ -54,6 +54,11 @@ class SupabaseUsersRepository:
             return self.find_by_email(identity)
         return self.find_by_id(identity)
 
+    def clear_spotify_data(self, user_id, *, imports_only):
+        return self.client.rpc("clear_spotify_data", {
+            "p_user_id": str(user_id), "p_imports_only": imports_only,
+        })
+
     def accept_community_rules(self, user_id, version):
         return self.client.rpc("accept_community_rules", {"p_user_id": str(user_id), "p_version": version})
 

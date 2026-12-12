@@ -1,0 +1,47 @@
+:root {
+  color-scheme: dark;
+  font: 100%/1.6 system-ui, sans-serif;
+  background: #171515;
+  color: #d9cfe0;
+}
+* { box-sizing: border-box; }
+body { max-width: 45rem; padding: 1.5rem clamp(1rem, 5vw, 2.5rem); margin: auto; overflow-wrap: anywhere; }
+header, footer, nav, .brand { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; }
+header, footer { justify-content: space-between; }
+.brand { color: #faf5ff; font-size: 1.35rem; font-weight: 800; gap: .55rem; letter-spacing: -.04em; }
+.brand span {
+  width: 1.55rem;
+  height: 1.8rem;
+  clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+  background: linear-gradient(30deg, #6818ad 36%, #a16bcf 36% 57%, #d5bcea 57%);
+}
+a { color: #d7b9fc; text-underline-offset: .22em; }
+nav, footer { font-size: .9rem; font-weight: 600; }
+nav a, footer a { display: inline-flex; align-items: center; min-height: 44px; }
+nav a { color: #c7bacf; text-decoration: none; }
+nav [aria-current], a:hover { color: #f6ecff; text-decoration: underline; text-decoration-color: #c5a4ea; }
+main { margin: 2.5rem 0; }
+h1, h2, summary { color: #faf5ff; line-height: 1.22; }
+h1 { font-size: clamp(2rem, 6vw, 2.8rem); letter-spacing: -.045em; margin: 0 0 .7rem; }
+h2 { font-size: 1.25rem; margin: 2rem 0 .5rem; }
+p { margin: .5rem 0 1rem; }
+.intro { font-size: 1.13rem; color: #eee4f4; margin: 1.3rem 0; }
+.date, small { color: #c7bacf; font-size: .91rem; }
+.panel { border: 1px solid #42364a; background: #211c26; padding: 0 1rem; border-radius: 17px; }
+.panel[role] { padding: 1rem; }
+.panel h2 { margin: 0; }
+details + details, footer { border-top: 1px solid #493c50; }
+summary { padding: 1rem 0; font-weight: 600; cursor: pointer; }
+summary::marker { color: #c5afe4; }
+details p { margin-top: 0; }
+label { display: block; font-weight: 600; margin: 1rem 0 .3rem; }
+input, textarea, select, button { width: 100%; min-height: 48px; font: inherit; font-weight: 400; padding: .65rem; margin-top: .3rem; background: #211c26; color: #faf5ff; border: 1px solid #887694; border-radius: 10px; }
+textarea { resize: vertical; }
+button { margin-top: 1.2rem; font-weight: 700; color: #21102f; background: #cfb7ea; cursor: pointer; }
+:focus-visible { outline: 3px solid #d5b5fa; outline-offset: 3px; }
+.error { color: #ffb9ca; }
+footer { padding-top: 1rem; }
+@media (max-width: 38rem) {
+  main { margin-top: 1.4rem; }
+  nav { flex-basis: 100%; gap: .2rem .75rem; justify-content: space-between; font-size: .86rem; }
+}

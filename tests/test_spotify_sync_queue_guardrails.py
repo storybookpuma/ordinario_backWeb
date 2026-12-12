@@ -19,7 +19,7 @@ class SpotifySyncQueueGuardrailTests(unittest.TestCase):
         self.repos.users.find_by_identity.return_value = {
             "_id": "listener", "spotify_access_token": "test-connection"
         }
-        self.app = app_module.create_app(repos=self.repos, cache=TimedCache())
+        self.app = app_module.create_app({"TESTING": True}, repos=self.repos, cache=TimedCache())
         # Startup configuration remains local; simulate production request rules.
         self.app.config["IS_PRODUCTION"] = True
         self.client = self.app.test_client()

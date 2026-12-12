@@ -243,6 +243,7 @@ def invalidate_spotify_view_caches(cache, user_id, *, email=None, operation="Spo
         lambda: invalidate_user_session_caches(cache, email=email, user_id=user_id),
         lambda: invalidate_user_home_caches(cache, user_id),
         lambda: invalidate_user_profile_caches(cache, user_id),
+        lambda: cache.delete(f"badges:{user_id}"),
         lambda: cache.delete(f"premium_dashboard:{user_id}"),
         lambda: cache.delete(f"premium_taste_profile:{user_id}"),
         lambda: cache.delete_prefix(f"mobile:premium:{MOBILE_CACHE_VERSION}:{user_id}:"),

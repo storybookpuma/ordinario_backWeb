@@ -55,3 +55,55 @@ class SpotifyPublicReleaseTests(unittest.TestCase):
         self.assertTrue(result["skipped"])
         storage.download_storage_stream.assert_not_called()
         storage.delete_storage.assert_called_once_with(self.app.config["SPOTIFY_IMPORT_BUCKET"], "staging/fixture.json")
+
+
+class PrivacyControlsTests(unittest.TestCase):
+    def setUp(self):
+        self.module = importlib.import_module("src.app")
+        self.repos = MagicMock()
+        self.cache = TimedCache()
+        self.app = self.module.create_app(
+            {"TESTING": False, "IS_PRODUCTION": False, "SPOTIFY_PERSONAL_FEATURES": True,
+             "REDIS_URL": None}, repos=self.repos, cache=self.cache)
+        self.client = self.app.test_client()
+        self.user = {"_id": "owner", "email": "fixture@example.invalid",
+                     "spotify_access_token": "private", "last_spotify_sync_at": "yesterday"}
+        self.repos.users.find_by_identity.return_value = self.user
+        self.repos.users.find_session_by_identity.return_value = self.user
+        with self.app.app_context():
+            token = self.module.create_access_token(identity="owner")
+        self.auth = {"Authorization": "Bearer " + token}
+
+    def test_personal_flag_alone_cannot_enable_profiling(self):
+        from src.services.taste_profile import recompute_taste_profile
+        from src.jobs.spotify_sync import run_spotify_sync_job
+        self.assertEqual(self.client.post("/spotify/sync", headers=self.auth).status_code, 403)
+        with self.app.app_context():
+            self.assertIsNone(recompute_taste_profile(self.repos, self.user))
+        with patch.object(self.module, "app", self.app):
+            self.assertTrue(run_spotify_sync_job("owner")["skipped"])
+        self.repos.taste_profiles.upsert_for_user.assert_not_called()
+
+    def test_session_never_caches_tokens_but_can_offer_unlink(self):
+        self.repos.users.list_follower_ids.return_value = []
+        result = self.client.get("/me", headers=self.auth)
+        self.assertTrue(result.json["user"]["spotify_connected"])
+        cached = self.cache.get("session_user:owner")
+        self.assertNotIn("spotify_access_token", cached)
+        self.assertNotIn("last_spotify_sync_at", cached)
+
+    def test_each_scope_uses_only_authenticated_owner(self):
+        for method, path, imports in [("POST", "/unlink_spotify", False), ("DELETE", "/spotify/imports", True)]:
+            self.assertEqual(self.client.open(path, method=method).status_code, 401)
+            self.cache.set("badges:owner", ["old"])
+            result = self.client.open(path, method=method, headers=self.auth, json={"user_id": "another"})
+            self.assertEqual(result.status_code, 200)
+            self.repos.users.clear_spotify_data.assert_called_with("owner", imports_only=imports)
+            self.assertIsNone(self.cache.get("badges:owner"))
+            self.assertNotIn("private", result.get_data(as_text=True))
+
+    def test_missing_migration_does_not_report_success(self):
+        self.repos.users.clear_spotify_data.side_effect = RuntimeError("fixture")
+        result = self.client.post("/unlink_spotify", headers=self.auth)
+        self.assertEqual(result.status_code, 503)
+        self.assertEqual(result.json["code"], "spotify_cleanup_failed")

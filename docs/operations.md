@@ -187,8 +187,7 @@ configuration, not proof of provisioned infrastructure.
 This is a release configuration, not a production migration or permission from Spotify.
 
 - Set `SPOTIFY_PERSONAL_FEATURES=false` for the backend and workers, and build the
-  frontend with `EXPO_PUBLIC_SPOTIFY_PERSONAL_FEATURES=false`. Development keeps
-  the existing personal flows unless explicitly disabled. In release mode the
+  frontend with `EXPO_PUBLIC_SPOTIFY_PERSONAL_FEATURES=false`. Only isolated test fixtures exercise the legacy flows. The
   personal OAuth, playback polling, sync, archive import, and derived Plus features
   stay off; unlinking remains available and the monthly recap uses first-party
   ratings and favorites. The public Diary filters provider plays before paging.
@@ -213,6 +212,8 @@ This is a release configuration, not a production migration or permission from S
   only on the isolated test results.
 
 El [checklist de lanzamiento público](public-release-checklist.md) detalla acceso, diseño, retención, pruebas y decisiones pendientes. La referencia vigente para la solicitud pública es el nivel Business anunciado en diciembre de 2026.
+
+Consulta la [guía de acceso Business y tratamiento de datos](spotify-business.md) antes de actualizar la API. La migración `202612110006_spotify_privacy.sql` es necesaria para la desvinculación y el borrado de importaciones.
 
 ### Baja de cuenta
 

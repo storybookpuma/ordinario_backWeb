@@ -12,7 +12,6 @@ from redis.exceptions import RedisError, WatchError
 from rq import Retry
 
 from ..spotify_integration import get_valid_spotify_token, spotify_personal_features_enabled
-from ..services.entitlements import is_plus_user
 from ..utils.timestamp_cursor import parse_timestamp_cursor
 from ..services.taste_wall import build_taste_wall_payload
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
@@ -34,12 +33,6 @@ class SpotifySyncCoverageLimit(Exception):
 
 def _get_repos():
     return current_app.extensions["repositories"]
-
-
-def _require_plus_user(user):
-    if not is_plus_user(user):
-        return jsonify({"message": "SongBox Plus es requerido para esta función.", "code": "plus_required"}), 403
-    return None
 
 
 def _spotify_id_from_uri_or_url(value):
@@ -516,9 +509,6 @@ def spotify_import():
     user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    plus_error = _require_plus_user(user)
-    if plus_error:
-        return plus_error
 
     upload = request.files.get("file")
     if not upload:
@@ -597,9 +587,6 @@ def premium_listening_dashboard():
     user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    plus_error = _require_plus_user(user)
-    if plus_error:
-        return plus_error
 
     cache = current_app.extensions.get("cache")
     cache_key = f"premium_dashboard:{user['_id']}"
@@ -652,9 +639,6 @@ def premium_taste_profile():
     user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    plus_error = _require_plus_user(user)
-    if plus_error:
-        return plus_error
 
     cache = current_app.extensions.get("cache")
     cache_key = f"premium_taste_profile:{user['_id']}"
@@ -688,9 +672,6 @@ def premium_taste_profile_recompute():
     user = repos.users.find_basic_by_identity(get_jwt_identity())
     if not user:
         return jsonify({"message": "Usuario no encontrado."}), 404
-    plus_error = _require_plus_user(user)
-    if plus_error:
-        return plus_error
     profile = recompute_taste_profile(repos, user)
     invalidate_spotify_view_caches(
         current_app.extensions.get("cache"), user["_id"], email=user.get("email"), operation="taste profile recompute",

@@ -25,6 +25,7 @@ class InstrumentedSupabaseSession(requests.Session):
 
 
 ALLOWED_TABLES = {
+    "support_requests",
     "review_moderators",
     "password_reset_links",
     "account_deletion_cleanup",
@@ -54,6 +55,7 @@ ALLOWED_TABLES = {
 }
 
 ALLOWED_RPCS = {
+    "clear_spotify_data",
     "accept_community_rules",
     "report_songbox_profile", "pending_profile_reports", "decide_profile_report",
     "pending_review_reports",

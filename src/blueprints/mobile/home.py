@@ -536,6 +536,8 @@ def mobile_home():
     cache = get_cache()
     market = get_catalog_market()
     cache_key = mobile_home_cache_key(user["_id"], market)
+    if not spotify_personal_features_enabled():
+        cache_key += ":catalog"
     release = None
     cache_read_ok = bool(cache)
     cache_write_ok = bool(cache)

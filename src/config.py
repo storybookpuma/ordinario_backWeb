@@ -37,6 +37,8 @@ class Config:
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
     SMTP_SECURITY = os.getenv("SMTP_SECURITY", "starttls")
     SMTP_FROM = os.getenv("SMTP_FROM", "")
+    SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "").strip()
+    SONGBOX_OPERATOR = os.getenv("SONGBOX_OPERATOR", "").strip()
     SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
     SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
     REVENUECAT_WEBHOOK_AUTH_KEY = os.getenv("REVENUECAT_WEBHOOK_AUTH_KEY")

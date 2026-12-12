@@ -227,7 +227,7 @@ def invalidate_user_cache(email=None, user_id=None):
 
 
 # Registrar blueprints
-from .blueprints import community_rules, moderation, account_deletion, password_recovery, activity, billing, comments, favorites, mobile, notifications, profile_journal, ratings, reviews, search, social, spotify_data, spotify_link, videos
+from .blueprints import community_rules, moderation, account_deletion, password_recovery, activity, billing, comments, favorites, mobile, notifications, profile_journal, public_pages, ratings, reviews, search, social, spotify_data, spotify_link, videos
 
 
 
@@ -563,25 +563,35 @@ def update_username():
 @jwt_required()
 @rate_limit(10)
 def unlink_spotify():
-    user_identity = get_jwt_identity()
-    user = users_repository.find_by_identity(user_identity)
-    if not user:
-        return jsonify({'message': 'Usuario no encontrado'}), 404
+    return _clear_spotify_data(imports_only=False)
 
-    user_id = user.get("_id") or user.get("id")
-    users_repository.update_by_id(
-        user_id,
-        {'$set': {
-            'spotify_access_token': None,
-            'spotify_refresh_token': None,
-            'spotify_token_expires_at': None,
-        }}
-    )
+
+@core.delete('/spotify/imports')
+@jwt_required()
+@rate_limit(10)
+def delete_spotify_imports():
+    return _clear_spotify_data(imports_only=True)
+
+
+def _clear_spotify_data(*, imports_only):
+    user = users_repository.find_by_identity(get_jwt_identity())
+    if not user:
+        return jsonify({"message": "Usuario no encontrado"}), 404
+    user_id = user.get("_id") or user["id"]
+    try:
+        cleared = users_repository.clear_spotify_data(user_id, imports_only=imports_only)
+    except Exception:
+        logger.exception("Spotify data cleanup failed")
+        return json_error("No se pudo completar la eliminación. Inténtalo de nuevo.", 503,
+                          code="spotify_cleanup_failed")
+    if not cleared:
+        return jsonify({"message": "Usuario no encontrado"}), 404
     invalidate_spotify_view_caches(
-        current_app.extensions.get("cache"), user_id, email=user.get("email"), operation="Spotify unlink",
+        current_app.extensions.get("cache"), user_id, email=user.get("email"), operation="Spotify cleanup",
     )
-    updated_user = users_repository.find_by_id(user_id) or user
-    return jsonify({'message': 'Spotify desvinculado.', 'user': serialize_current_user(updated_user)}), 200
+    if imports_only:
+        return jsonify({"message": "Historial importado eliminado."}), 200
+    return jsonify({"message": "Spotify desvinculado.", "spotify_connected": False}), 200
 
 
 # ------------------------------ Endpoints de SearchScreen ----------------------------------
@@ -1002,7 +1012,7 @@ def user_badges():
         return jsonify({"message": "Usuario no encontrado."}), 404
 
     user_id = str(current_user["_id"])
-    cache_key = f"badges:{user_id}"
+    cache_key = f"badges:{user_id}" if spotify_personal_features_enabled() else f"public-badges:{user_id}"
     cached = current_app.extensions["cache"].get(cache_key)
     if cached is not None:
         return jsonify({"badges": cached}), 200
@@ -1043,7 +1053,8 @@ def user_badges():
 
         user_created = parse_timestamp(current_user.get("created_at"))
         account_age_days = (datetime.now(timezone.utc) - user_created).days if user_created else 0
-        latest_import = repositories.spotify_import_batches.latest_completed_for_user(user_id)
+        latest_import = (repositories.spotify_import_batches.latest_completed_for_user(user_id)
+                         if spotify_personal_features_enabled() else None)
         import_summary = (latest_import or {}).get("summary") or {}
         imported_plays = int(import_summary.get("processedPlays") or 0)
         imported_hours = float(import_summary.get("totalHours") or 0)
@@ -1116,9 +1127,11 @@ def create_app(config=None, *, repos=None, cache=None):
     if config is not None:
         application.config.update(config)
 
-    personal_default = os.getenv("SPOTIFY_PERSONAL_FEATURES", not application.config["IS_PRODUCTION"])
-    application.config["SPOTIFY_PERSONAL_FEATURES"] = parse_personal_features(
-        application.config.get("SPOTIFY_PERSONAL_FEATURES", personal_default)
+    # Legacy listening analytics are isolated to fixture tests. A deployment
+    # flag alone must never re-enable ingestion or profiling.
+    application.config["SPOTIFY_PERSONAL_FEATURES"] = (
+        application.testing and not application.config["IS_PRODUCTION"]
+        and parse_personal_features(application.config.get("SPOTIFY_PERSONAL_FEATURES", True))
     )
 
     logging.basicConfig(level=logging.INFO)
@@ -1154,7 +1167,7 @@ def create_app(config=None, *, repos=None, cache=None):
     application.register_error_handler(500, handle_unexpected_error)
 
     for blueprint in (
-        community_rules.bp, moderation.bp, account_deletion.bp, password_recovery.bp, activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
+        public_pages.bp, community_rules.bp, moderation.bp, account_deletion.bp, password_recovery.bp, activity.bp, billing.bp, comments.bp, favorites.bp, mobile.bp, notifications.bp,
         profile_journal.bp, ratings.bp, reviews.bp, search.bp, social.bp, spotify_data.bp, spotify_link.bp, videos.bp, core,
     ):
         application.register_blueprint(blueprint)

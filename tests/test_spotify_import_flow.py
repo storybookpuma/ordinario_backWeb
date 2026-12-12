@@ -167,6 +167,8 @@ class ImportStatusTests(unittest.TestCase):
         from src.utils.cache import TimedCache
 
         self.app = self.app_module.app
+        self.old_personal = self.app.config["SPOTIFY_PERSONAL_FEATURES"]
+        self.app.config["SPOTIFY_PERSONAL_FEATURES"] = True
         self.old_repos = self.app.extensions["repositories"]
         self.old_cache = self.app.extensions["cache"]
         self.old_storage = self.app.extensions["supabase"]
@@ -183,6 +185,7 @@ class ImportStatusTests(unittest.TestCase):
         self.headers = {"Authorization": f"Bearer {token}"}
 
     def tearDown(self):
+        self.app.config["SPOTIFY_PERSONAL_FEATURES"] = self.old_personal
         self.app.extensions["repositories"] = self.old_repos
         self.app.extensions["cache"] = self.old_cache
         self.app.extensions["supabase"] = self.old_storage
