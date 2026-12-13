@@ -72,7 +72,8 @@ class LocalPostgres:
                 "-l",
                 log,
                 "-o",
-                f"-c listen_addresses='' -k {self.folder} -c unix_socket_permissions=0700",
+                # Synthetic credits acquire over 10,000 distinct transaction locks in one rollback.
+                f"-c listen_addresses='' -k {self.folder} -c unix_socket_permissions=0700 -c max_locks_per_transaction=256",
                 "-w",
                 "start",
             )
