@@ -79,6 +79,24 @@ def main():
             )
             return response
 
+        local.db.query("""
+            insert into public.songbox_editorial_tags(catalog_item_id,genre,release_year)
+            select distinct catalog_item_id,'Indie',1998 from public.ratings
+            where entity_type='song' and entity_id='song-582';
+        """)
+        chart = "/charts/top_rated?entityType=song&limit=50&days=7&sort=weighted"
+        page = request(chart).json()
+        require(len(page["items"]) == 50, "Missing chart winners")
+        require(page["ranking"]["genres"] == ["Indie"], "Missing SongBox editorial choice")
+        require(page["ranking"]["decades"] == [1990], "Missing editorial year")
+        for market in ("MX", "ES"):
+            hits = request(chart + "&genre=Indie&decade=1990&minVotes=10", market=market).json()["items"]
+            require(len(hits) == 1 and hits[0]["entityId"] == "song-582", "Filtered after limiting")
+            require(hits[0]["ratingCount"] == 20 and hits[0]["image"], "Lost vote total or display data")
+        require(request(chart + "&minVotes=25").json()["items"] == [], "Minimum ignored")
+        request(chart + "&decade=1993", status=400)
+        print("Community rankings filtered the full vote set with SongBox editorial tags.")
+
         def overlap(target, actor=0, status=200):
             return request("/profile_compatibility?profile_id=" + target, actor, status).json()
 

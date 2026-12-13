@@ -3,6 +3,7 @@ from copy import deepcopy
 from flask import current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
+from ...services.artist_highlights import artist_highlights, credit_work
 from ...services.catalog_cards import remember_catalog_cards
 from ...services.catalog_limits import remaining_pause
 from ...services.artist_releases import (
@@ -89,6 +90,7 @@ def _entity_detail(row, entity_type, entity_id):
             "artist_ids": metadata.get("artist_ids") or [],
             "cover_image": (row or {}).get("image"),
             "release_date": metadata.get("release_date"),
+            "albumType": metadata.get("albumType"),
             "total_tracks": metadata.get("total_tracks") or len(metadata.get("tracks") or []),
             "url": (row or {}).get("spotify_url"),
             "tracks": metadata.get("tracks") or [],
@@ -117,6 +119,8 @@ def _build_entity_public_payload(repos, entity_type, entity_id, access_token=Non
     if entity_type == "album":
         cacheable = cacheable and len(detail["tracks"]) >= int(detail["total_tracks"])
     detail.update(repos.ratings.summarize_entity(entity_type, entity_id))
+    if detail.get("ratingCount"):
+        credit_work(repos, entity_type, entity_id, detail)
     detail["commentCount"] = _comment_count(repos, entity_type, entity_id)
 
     if entity_type == "artist":
@@ -260,3 +264,16 @@ def mobile_artist_releases(artist_id):
     except Exception:
         current_app.logger.exception("Error loading mobile artist releases")
         return internal_error("Error al cargar lanzamientos.")
+
+
+@jwt_required()
+@rate_limit(90)
+def mobile_artist_highlights(artist_id):
+    repos = get_repositories()
+    if not get_basic_user(repos):
+        return jsonify({"message": "Usuario no encontrado."}), 404
+    try:
+        return jsonify(artist_highlights(repos, get_cache(), artist_id, get_catalog_market()))
+    except Exception:
+        current_app.logger.exception("Error loading artist highlights")
+        return internal_error("No se pudieron cargar las calificaciones de la comunidad.")

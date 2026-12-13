@@ -44,6 +44,39 @@ class CommunityReadModelTests(unittest.TestCase):
         self.assertNotIn("entityType", r.json["items"][0])
         self.repos.music_entities.find_many.assert_called_once_with("song", ["b", "a"])
 
+    def test_ranking_filters_cache_and_mapping(self):
+        fixture = {"items": [{"entityId": "album-1", "name": "Local", "averageRating": 8,
+                              "ratingCount": 7, "reviewCount": 3, "image": "https://example.invalid/1"}],
+                   "genres": ["Indie"], "decades": [1990]}
+        rpc = MagicMock()
+        rpc.rpc.return_value = fixture
+        self.repos.ratings = SupabaseRatingsRepository(rpc)
+        path = "/charts/top_rated?entityType=album&sort=reviews&days=30&minVotes=5&genre=Indie&decade=1990"
+        with patch.object(self.module, "get_valid_spotify_token") as token:
+            for _ in range(2):
+                result = self.client.get(path, headers=self.headers)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json["items"], fixture["items"])
+                self.assertEqual(result.json["ranking"]["genres"], ["Indie"])
+                self.assertEqual(result.json["ranking"]["filters"]["days"], 30)
+            rpc.rpc.assert_called_once_with("songbox_community_chart", {
+                "p_entity_type": "album", "p_limit": 20, "p_sort": "reviews", "p_days": 30,
+                "p_votes": 5, "p_genre": "Indie", "p_decade": 1990,
+            })
+            self.client.get(path.replace("days=30", "days=7"), headers=self.headers)
+            self.assertEqual(rpc.rpc.call_count, 2)
+            token.assert_not_called()
+
+    def test_chart_rejects_unsupported_filters_and_retries_invalid_pages(self):
+        url = "/charts/top_rated?entityType=artist&"
+        for query in ["sort=spotify", "days=abc", "days=-1", "decade=1993", "minVotes=4", "genre="+"a"*41]:
+            self.assertEqual(self.client.get(url + query, headers=self.headers).status_code, 400)
+        chart = self.repos.ratings.community_chart
+        chart.assert_not_called()
+        chart.side_effect = [None, {"items": [], "genres": [], "decades": []}]
+        self.assertEqual(self.client.get(url + "sort=weighted", headers=self.headers).status_code, 503)
+        self.assertEqual(self.client.get(url + "sort=weighted", headers=self.headers).status_code, 200)
+
     def test_profile_totals_come_from_storage_not_the_preview_or_session(self):
         profile = {"_id": "viewer", "username": "example", "following": ["sample"]}
         self.repos.users.find_session_by_identity.return_value = profile

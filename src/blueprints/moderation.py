@@ -2,7 +2,7 @@ from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import jwt_required
 
 from ..utils.api import get_json_body, get_string_field, json_error, rate_limit
-from ..utils.cache import invalidate_after_write, invalidate_mobile_entity_public_cache
+from ..utils.cache import invalidate_after_write, invalidate_groups, invalidate_mobile_entity_public_cache
 from ..utils.session import get_basic_user, get_repositories
 from ..services.posting import active_suspension
 
@@ -83,6 +83,7 @@ def decide_report(report_id, profile):
         cache = current_app.extensions["cache"]
         kind, entity = result["entityType"], result["entityId"]
         invalidate_after_write("review moderation",
+                               lambda: invalidate_groups(cache, f"charts:top_rated:v2:{kind}:"),
                                lambda: cache.delete_prefix(f"comments:{kind}:{entity}:"),
                                lambda: invalidate_mobile_entity_public_cache(cache, kind, entity),
                                lambda: cache.delete_prefix("activity:"), lambda: cache.delete_prefix("mobile:profile:"),

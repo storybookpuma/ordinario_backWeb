@@ -6,6 +6,7 @@ import logging
 from redis.exceptions import RedisError
 
 from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
+from ..services.artist_highlights import credit_cached_vote
 from ..services.rating_effects import refresh_rating_views
 from ..spotify_integration import spotify_personal_features_enabled
 
@@ -18,6 +19,8 @@ def _get_repos():
 
 
 def _rating_response(repos, user, entity_type, entity_id, rating, *, action, message, status, **metadata):
+    if rating:
+        credit_cached_vote(repos, current_app.extensions.get("cache"), entity_type, entity_id)
     summary = refresh_rating_views(
         repos, current_app.extensions.get("cache"), current_app.config.get("REDIS_URL"),
         user, entity_type, entity_id, rating, action=action, **metadata,

@@ -20,6 +20,7 @@ class MobileRouteTests(unittest.TestCase):
             ("mobile.mobile_home", "/mobile/home", "GET"),
             ("mobile.mobile_profile_me", "/mobile/profile/me", "GET"),
             ("mobile.mobile_entity", "/mobile/entity/<entity_type>/<entity_id>", "GET"),
+            ("mobile.mobile_artist_highlights", "/mobile/entity/artist/<artist_id>/highlights", "GET"),
             ("mobile.mobile_artist_releases", "/mobile/entity/artist/<artist_id>/releases", "GET"),
             ("mobile.mobile_premium_insights", "/mobile/premium/insights", "GET"),
             ("mobile.mobile_backfill_entities", "/mobile/admin/backfill-entities", "POST"),
@@ -55,3 +56,42 @@ class MobileRouteTests(unittest.TestCase):
         self.assertIsNone(self.cache.get(detail_key))
         self.assertIsNone(self.cache.get(releases_key))
         self.assertIsNotNone(self.cache.get(other_key))
+
+    def test_highlights_auth_and_verified_credits(self):
+        from flask_jwt_extended import create_access_token
+
+        client = self.app.test_client()
+        url = "/mobile/entity/artist/main/highlights"
+        self.assertEqual(client.get(url).status_code, 401)
+        with self.app.app_context():
+            token = create_access_token(identity="viewer")
+        headers = {"Authorization": "Bearer " + token, "X-Catalog-Market": "MX"}
+        self.repos.users.find_basic_by_identity.return_value = {"_id": "u1", "username": "viewer"}
+        self.repos.ratings.find_user_rating.return_value = None
+        self.repos.ratings.summarize_entity.return_value = {
+            "averageRating": 9, "ratingCount": 1, "ratingDistribution": {"9": 1},
+        }
+        key = mobile_entity_public_cache_key("song", "track", "MX", cache=self.cache)
+        self.cache.set(key, {"song": {"id": "track", "artist_ids": ["main", "guest"]}}, ttl=60)
+        response = client.post("/rate_entity", headers=headers, json={
+            "rating": 9, "entityType": "song", "entityId": "track", "artist": "wrong",
+        })
+        self.assertEqual(response.status_code, 201, response.json)
+        self.repos.ratings.credit_rated_work.assert_called_once_with("song", "track", ["main", "guest"])
+        song = {"entityType": "song", "entityId": "track", "name": "Luz", "image": "cover",
+                "averageRating": 9, "ratingCount": 1}
+        self.repos.ratings.artist_highlights.return_value = [song]
+        self.assertEqual(client.get(url, headers=headers).json, {"songs": [song], "albums": []})
+        self.repos.ratings.artist_highlights.assert_called_once_with("main")
+
+    def test_single_is_not_an_album_and_unknown_names_are_omitted(self):
+        from src.services.artist_highlights import artist_highlights, credit_work
+
+        detail = {"id": "work", "artist_ids": ["artist"], "albumType": "single"}
+        credit_work(self.repos, "album", "work", detail)
+        self.repos.ratings.credit_rated_work.assert_not_called()
+        credit_work(self.repos, "album", "work", {**detail, "albumType": "album"})
+        self.repos.ratings.credit_rated_work.assert_called_once_with("album", "work", ["artist"])
+        self.repos.ratings.artist_highlights.return_value = [{"entityType": "album", "entityId": "work"}]
+        self.repos.music_entities.find_many.return_value = []
+        self.assertEqual(artist_highlights(self.repos, self.cache, "artist", "MX"), {"albums": [], "songs": []})

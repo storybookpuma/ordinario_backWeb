@@ -127,6 +127,8 @@ def verified_restore(binaries, workspace):
         ROOT / "tests" / "catalog_activity_links.sql",
         FIXTURES / "verify.sql",
         FIXTURES / "phase3.sql",
+        FIXTURES / "community_charts.sql",
+        FIXTURES / "artist_highlights.sql",
     ]
     backup = workspace / "fixture.dump"
     with LocalPostgres(binaries, workspace / "source").running() as source:

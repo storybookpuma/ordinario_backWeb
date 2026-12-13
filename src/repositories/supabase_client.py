@@ -75,6 +75,9 @@ ALLOWED_RPCS = {
     "reconcile_revenuecat_entitlement",
     "rating_summary",
     "top_rated_entities",
+    "songbox_community_chart",
+    "credit_rated_work",
+    "songbox_artist_highlights",
     "songbox_profile_overlap",
     "songbox_badge_progress",
 }

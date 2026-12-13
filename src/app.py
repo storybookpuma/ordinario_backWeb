@@ -27,7 +27,7 @@ from .utils.session import get_basic_user, get_session_user, profile_hidden
 from .spotify_integration import parse_personal_features
 from .utils.catalog_market import get_catalog_market
 from .services.catalog_cards import enrich_saved_favorites
-from .services.community_ranking import cached_chart
+from .services.community_ranking import cached_chart, chart_filters, filtered_chart
 from .services.operations import dependency_status, operations_check
 from .services.profile_counts import build_profile_counts
 from .services.profile_metrics import compatibility_payload, unlocked_badges
@@ -841,14 +841,25 @@ def top_rated_charts():
 
     cache = current_app.extensions["cache"]
     try:
-        results = cached_chart(repositories, cache, entity_type, limit)
+        filters = chart_filters(request.args)
+    except ValueError:
+        return json_error("Filtros de ranking inválidos.", 400, code="invalid_chart_filters")
+
+    try:
+        extra = {}
+        if filters:
+            page = filtered_chart(repositories, cache, entity_type, limit, filters)
+            results = page["items"]
+            extra = {"ranking": {"filters": filters, "genres": page["genres"], "decades": page["decades"]}}
+        else:
+            results = cached_chart(repositories, cache, entity_type, limit)
         if not spotify_personal_features_enabled():
             cards = enrich_saved_favorites(
                 [{**item, "entityType": entity_type} for item in results],
                 repositories, cache, get_catalog_market(),
             )
             results = [{key: value for key, value in card.items() if key != "entityType"} for card in cards]
-        return jsonify({"entityType": entity_type, "items": results}), 200
+        return jsonify({"entityType": entity_type, "items": results, **extra}), 200
 
     except CacheBuildBusy:
         return retry_error("El ranking se está actualizando.", "ranking_busy", 1)

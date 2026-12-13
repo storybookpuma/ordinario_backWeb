@@ -1,5 +1,8 @@
 """Build the community ranking from the database and shared catalog only."""
 
+import hashlib
+import json
+
 from .music_catalog import looks_like_raw_id
 from ..utils.cache import get_or_build, scoped_key
 
@@ -37,3 +40,34 @@ def build_community_ranking(repos, entity_type, limit, *, include_unlabeled=True
             "artist": row.get("artist") or item.get("artist"),
         })
     return results
+
+
+def chart_filters(args):
+    """Keep older clients on their exact historical ordering and response."""
+    if not any(key in args for key in ("sort", "days", "minVotes", "genre", "decade")):
+        return None
+    order = args.get("sort", "weighted")
+    days = int(args.get("days", 0))
+    votes = int(args.get("minVotes", 1))
+    genre = args.get("genre", "").strip() or None
+    decade = int(args["decade"]) if "decade" in args else None
+    if (order not in ("weighted", "average", "votes", "reviews")
+            or days not in (0, 7, 30, 365) or votes not in (1, 5, 10, 25, 50, 100)
+            or (genre and (len(genre) > 40 or not genre.isprintable()))
+            or (decade is not None and decade not in range(1800, 2100, 10))):
+        raise ValueError("Invalid chart filters")
+    return {"sort": order, "days": days, "minVotes": votes, "genre": genre, "decade": decade}
+
+
+def filtered_chart(repos, cache, entity_type, limit, filters):
+    signature = hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
+    key = scoped_key(cache, f"charts:top_rated:v2:{entity_type}:", f"community:{limit}:{signature}")
+
+    def build():
+        page = repos.ratings.community_chart(entity_type, limit, filters)
+        if not isinstance(page, dict) or any(not isinstance(page.get(k), list) for k in ("items", "genres", "decades")):
+            raise ValueError("Malformed ranking page")
+        # Avoid creating a cache entry for every arbitrary genre supplied by clients.
+        return page, not filters["genre"] or filters["genre"] in page["genres"]
+
+    return get_or_build(cache, key, build, ttl=120)

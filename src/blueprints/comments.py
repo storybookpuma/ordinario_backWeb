@@ -86,6 +86,7 @@ def _invalidate_comment_count_cache(entity_type, entity_id):
     cache = current_app.extensions.get("cache")
     if cache and entity_type != "profile":
         invalidate_mobile_entity_public_cache(cache, entity_type, entity_id)
+        invalidate_groups(cache, f"charts:top_rated:v2:{entity_type}:")
 
 
 def _root_notification_id(repos, comment, entity_type, entity_id):

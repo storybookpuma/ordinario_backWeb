@@ -79,6 +79,20 @@ class SupabaseRatingsRepository:
         )
         return {row["entity_id"] for row in rows}
 
+    def credit_rated_work(self, kind, work, artists):
+        self.client.rpc("credit_rated_work", {"p_kind": kind, "p_work": work, "p_artists": artists})
+
+    def artist_highlights(self, artist_id):
+        return self.client.rpc("songbox_artist_highlights", {"p_artist": artist_id})
+
+    def community_chart(self, entity_type, limit, filters):
+        return self.client.rpc("songbox_community_chart", {
+            "p_entity_type": entity_type, "p_limit": limit,
+            "p_sort": filters["sort"], "p_days": filters["days"],
+            "p_votes": filters["minVotes"], "p_genre": filters["genre"],
+            "p_decade": filters["decade"],
+        })
+
     def top_rated(self, entity_type, limit=20):
         rows = self.client.rpc("top_rated_entities", {
             "p_entity_type": entity_type,
