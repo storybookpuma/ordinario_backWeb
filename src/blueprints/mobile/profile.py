@@ -46,7 +46,13 @@ def _build_mobile_profile_payload(repos, user):
     favorites = repos.favorites.list_for_user(user)
     following_ids = (user.get("following") or [])[:12]
     following_users = repos.users.find_many_by_ids(following_ids) if following_ids else []
+    try:
+        ratings = repos.ratings.profile_ratings(user_id)
+    except Exception:
+        current_app.logger.warning("Profile rating summary unavailable")
+        ratings = None
     return {
+        "ratingSummary": ratings if isinstance(ratings, dict) else None,
         "user": {
             "id": user_id,
             "username": user.get("username"),

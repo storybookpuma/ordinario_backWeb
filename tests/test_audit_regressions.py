@@ -122,6 +122,7 @@ class AuditRouteTests(unittest.TestCase):
     def test_catalog_detail_retries_after_429_then_caches_complete_response(self):
         self.repos.ratings.summarize_entity.return_value = {}
         self.repos.ratings.find_user_rating.return_value = None
+        self.repos.ratings.song_ratings_for_user.return_value = {}
         self.repos.favorites.exists.return_value = False
         self.repos.comments.count_for_entity.return_value = 0
         self.repos.music_entities.find.return_value = None
@@ -194,6 +195,7 @@ class AuditRouteTests(unittest.TestCase):
     def test_known_partial_album_remains_visible_and_is_not_cached(self):
         self.repos.ratings.summarize_entity.return_value = {}
         self.repos.ratings.find_user_rating.return_value = None
+        self.repos.ratings.song_ratings_for_user.return_value = {}
         self.repos.favorites.exists.return_value = False
         self.repos.comments.count_for_entity.return_value = 0
         row = {"name": "Known Album", "image": "cover", "artist": "Demo Artist",

@@ -207,6 +207,14 @@ def mobile_entity(entity_type, entity_id):
         detail = payload.get(entity_type)
         if detail:
             detail.update(_entity_state(repos, user, entity_type, entity_id))
+            # Private data belongs only in this request's deep copy.
+            if entity_type == "album" and detail.get("tracks"):
+                ids = [t.get("id") or t.get("entityId") or t.get("song_id") for t in detail["tracks"]]
+                try:
+                    detail["trackRatings"] = repos.ratings.song_ratings_for_user(ids, user.get("_id") or user["id"])
+                except Exception:
+                    current_app.logger.warning("Album track ratings unavailable")
+                    detail["trackRatings"] = None
 
         log_perf("mobile_entity", duration_ms=elapsed_ms(started), public_cache_hit=public_cache_hit, entity_type=entity_type)
         return jsonify(payload), 200

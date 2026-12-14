@@ -70,6 +70,21 @@ class SupabaseRatingsRepository:
         )
         return {str(row["user_id"]): row["rating"] for row in rows}
 
+    def song_ratings_for_user(self, song_ids, user_id):
+        # Keep PostgREST URLs small even on boxed sets. Never fetch other listeners.
+        ids = list(dict.fromkeys(str(value) for value in song_ids if value))
+        ratings = {}
+        for offset in range(0, len(ids), 75):
+            batch = ids[offset:offset + 75]
+            if any(not value.replace("-", "").replace("_", "").isalnum() for value in batch):
+                raise ValueError("Invalid song identifier")
+            rows = self.client.select(
+                self.table, columns="entity_id,rating", entity_type="song",
+                user_id=str(user_id), entity_id_in=",".join(batch),
+            )
+            ratings.update({row["entity_id"]: row["rating"] for row in rows})
+        return ratings
+
     def rated_entity_ids(self, entity_type, entity_ids, user_id):
         if not entity_ids:
             return set()
@@ -81,6 +96,9 @@ class SupabaseRatingsRepository:
 
     def credit_rated_work(self, kind, work, artists):
         self.client.rpc("credit_rated_work", {"p_kind": kind, "p_work": work, "p_artists": artists})
+
+    def profile_ratings(self, user_id):
+        return self.client.rpc("songbox_profile_ratings", {"p_user_id": str(user_id)})
 
     def artist_highlights(self, artist_id):
         return self.client.rpc("songbox_artist_highlights", {"p_artist": artist_id})

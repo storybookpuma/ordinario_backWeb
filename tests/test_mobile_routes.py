@@ -15,6 +15,27 @@ class MobileRouteTests(unittest.TestCase):
             {"TESTING": True, "REDIS_URL": None}, repos=self.repos, cache=self.cache,
         )
 
+    def test_private_rating_summary_is_optional_and_scoped(self):
+        from src.blueprints.mobile.profile import _build_mobile_profile_payload
+        from src.repositories.supabase.ratings_repository import SupabaseRatingsRepository
+
+        db = MagicMock()
+        self.repos.ratings = SupabaseRatingsRepository(db)
+        summary = {"distribution": {"9": 1200}, "favoriteRatings": {"album:record": 9}}
+        db.rpc.side_effect = [summary, RuntimeError("missing migration")]
+        with (
+            self.app.app_context(),
+            patch("src.blueprints.mobile.profile.spotify_personal_features_enabled", return_value=False),
+            patch("src.blueprints.mobile.profile.build_profile_counts", return_value={}),
+        ):
+            payload = _build_mobile_profile_payload(self.repos, {"_id": "viewer"})
+            db.rpc.assert_called_once_with("songbox_profile_ratings", {"p_user_id": "viewer"})
+            self.assertEqual(payload["ratingSummary"], summary)
+            with self.assertLogs(self.app.logger, level="WARNING"):
+                fallback = _build_mobile_profile_payload(self.repos, {"_id": "other"})
+            self.assertIsNone(fallback["ratingSummary"])
+            self.assertEqual(fallback["user"]["id"], "other")
+
     def test_mobile_routes_keep_urls_methods_and_endpoint_names(self):
         expected = {
             ("mobile.mobile_home", "/mobile/home", "GET"),
