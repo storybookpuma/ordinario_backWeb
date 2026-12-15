@@ -3,7 +3,6 @@ import os
 import unittest
 from unittest.mock import patch
 
-
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")

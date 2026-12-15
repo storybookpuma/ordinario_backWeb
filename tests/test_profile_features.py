@@ -1,10 +1,9 @@
-from datetime import datetime
 import importlib
 import os
-from types import SimpleNamespace
 import unittest
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
-
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")

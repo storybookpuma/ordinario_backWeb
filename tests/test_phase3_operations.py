@@ -11,7 +11,8 @@ from requests import Timeout
 from rq import Queue, SimpleWorker
 from rq.utils import utcformat
 
-from src.services import operations, regional_discovery as regional
+from src.services import operations
+from src.services import regional_discovery as regional
 from src.services.catalog_limits import BACKOFF_KEY
 from src.utils.cache import RedisCache, TimedCache
 

@@ -48,8 +48,10 @@ class RedisIntegrationTests(unittest.TestCase):
     def test_reserved_rq_ids_enqueue_from_all_maintenance_callers(self):
         from rq import Queue
         from rq.job import Job
+
         from src.blueprints import favorites
         from src.blueprints.mobile import admin
+        from src.jobs import taste_profile
         from src.services import artist_releases, rating_effects
         from src.utils.jobs import stable_job_id
 
@@ -71,15 +73,20 @@ class RedisIntegrationTests(unittest.TestCase):
         }
         try:
             with (
-                patch.object(rating_effects, "create_queue", return_value=queue),
-                patch.object(favorites, "create_queue", return_value=queue),
+                patch.object(taste_profile, "create_queue", return_value=queue),
                 patch.object(admin, "create_queue", return_value=queue),
                 patch.object(artist_releases, "create_queue", return_value=queue),
                 patch.dict(os.environ, {"BACKFILL_SECRET": "synthetic-only"}),
             ):
                 with app.app_context():
-                    self.assertIsNotNone(rating_effects._enqueue_taste_profile_recompute(config["REDIS_URL"], user_rating))
-                    self.assertIsNotNone(favorites._enqueue_taste_profile_recompute(user_favorite))
+                    app.config["SPOTIFY_PERSONAL_FEATURES"] = True
+                    repos.ratings.summarize_entity.return_value = {
+                        "averageRating": 8, "ratingCount": 1, "ratingDistribution": {"8": 1},
+                    }
+                    rating_effects.refresh_rating_views(
+                        repos, None, config["REDIS_URL"], user_rating, "album", "album-id", 8, action="rate",
+                    )
+                    favorites._refresh_after_change(user_favorite, "song", "song-id", changed=True)
                     self.assertIsNotNone(artist_releases.enqueue_artist_release_refresh(repos, suggested_artist))
                 response = app.test_client().post(
                     "/mobile/admin/refresh-artist-releases",

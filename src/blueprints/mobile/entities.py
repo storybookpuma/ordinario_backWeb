@@ -4,14 +4,14 @@ from flask import current_app, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from ...services.artist_highlights import artist_highlights, credit_work
-from ...services.catalog_cards import remember_catalog_cards
-from ...services.catalog_limits import remaining_pause
 from ...services.artist_releases import (
     artist_release_page_from_db,
     artist_release_page_from_spotify,
     artist_release_preview,
     enqueue_artist_release_refresh,
 )
+from ...services.catalog_cards import remember_catalog_cards
+from ...services.catalog_limits import remaining_pause
 from ...services.music_catalog import (
     ensure_album_tracks,
     entity_card,
@@ -24,7 +24,11 @@ from ...services.music_catalog import (
 from ...spotify_integration import get_valid_spotify_token
 from ...utils.api import get_int_arg, internal_error, json_error, rate_limit, retry_error
 from ...utils.cache import (
-    MOBILE_CACHE_VERSION, CacheBuildBusy, entity_state_cache_key, get_or_build, mobile_entity_public_cache_key,
+    MOBILE_CACHE_VERSION,
+    CacheBuildBusy,
+    entity_state_cache_key,
+    get_or_build,
+    mobile_entity_public_cache_key,
 )
 from ...utils.catalog_market import get_catalog_market
 from ...utils.perf import elapsed_ms, log_perf, now_ms

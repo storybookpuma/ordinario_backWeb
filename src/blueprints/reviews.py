@@ -1,13 +1,21 @@
-from flask import Blueprint, jsonify, request, current_app
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from marshmallow import ValidationError
 import logging
 
-from ..utils.api import get_json_body, get_string_field, get_int_arg, validate_entity_type, rate_limit, internal_error
-from ..services.taste_profile import safe_recompute_taste_profile
-from .community_rules import has_accepted_rules, rules_required
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from marshmallow import ValidationError
+
 from ..services.posting import check_text, posting_failure
+from ..services.taste_profile import safe_recompute_taste_profile
+from ..utils.api import (
+    get_int_arg,
+    get_json_body,
+    get_string_field,
+    internal_error,
+    rate_limit,
+    validate_entity_type,
+)
 from ..utils.cache import invalidate_groups
+from .community_rules import has_accepted_rules, rules_required
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("reviews", __name__)

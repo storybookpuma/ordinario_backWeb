@@ -6,7 +6,6 @@ from requests import HTTPError
 
 from ..utils.api import json_error
 
-
 ABUSE = re.compile(
     r"\b(?:te voy a matar|voy a matarte|ojala te mueras|matate|suicidate|"
     r"kill yourself|i will kill you|eres (?:un |una )?(?:idiota|imbecil|basura|pendejo|pendeja)|"

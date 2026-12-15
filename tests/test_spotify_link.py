@@ -1,8 +1,8 @@
 import importlib
 import os
 import unittest
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from src.utils.cache import TimedCache
 

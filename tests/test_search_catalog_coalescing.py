@@ -1,7 +1,7 @@
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Lock
 from time import sleep
-import unittest
 from unittest.mock import MagicMock, patch
 
 from requests import Timeout

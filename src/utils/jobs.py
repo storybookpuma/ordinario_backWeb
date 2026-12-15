@@ -4,9 +4,8 @@ import re
 
 try:
     import redis
-    from rq import Queue
+    from rq import Queue, Retry
     from rq.job import Job
-    from rq import Retry
 except ImportError:  # pragma: no cover - optional production dependency
     redis = None
     Queue = None

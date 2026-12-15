@@ -3,7 +3,15 @@ import logging
 import secrets
 from urllib.parse import urlsplit, urlunsplit
 
-from flask import Blueprint, current_app, jsonify, make_response, redirect, render_template_string, request
+from flask import (
+    Blueprint,
+    current_app,
+    jsonify,
+    make_response,
+    redirect,
+    render_template_string,
+    request,
+)
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
 from ..security import encrypt_token

@@ -7,7 +7,7 @@ import spotipy
 from redis.exceptions import RedisError
 from requests import RequestException
 
-from .catalog_limits import catalog_client, catalog_call
+from .catalog_limits import catalog_call, catalog_client
 from .music_catalog import get_spotify_app_token, spotify_image
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ def _fill_cold_cards(cache, market, pending):
                 return {}
         keys = [_key(market, *item) for item in pending]
         found = cache.get_many(keys)
-        unresolved = [item for item, key in zip(pending, keys) if key not in found]
+        unresolved = [item for item, key in zip(pending, keys, strict=True) if key not in found]
         if not unresolved or cache.get("catalog:favorite-cooldown"):
             return found
 

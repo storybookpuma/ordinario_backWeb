@@ -1,14 +1,16 @@
 # spotify_integration.py
 
+import logging
 import os
+import time
+from datetime import timedelta
+
+from flask import current_app, request
 from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyOAuth
-import time
-import logging
-from flask import current_app, request
 
 from .security import decrypt_token, encrypt_token
-
+from .utils.dates import parse_datetime
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,11 @@ def parse_personal_features(value):
 
 def spotify_personal_features_enabled():
     return parse_personal_features(current_app.config.get("SPOTIFY_PERSONAL_FEATURES", True))
+
+
+def next_spotify_sync_at(user):
+    last_sync = parse_datetime(user.get("last_spotify_sync_at"))
+    return last_sync + timedelta(hours=24) if last_sync else None
 
 
 def get_spotify_redirect_uri():

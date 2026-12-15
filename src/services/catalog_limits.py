@@ -3,7 +3,6 @@
 import logging
 
 import spotipy
-
 from flask import current_app, has_app_context
 from redis.exceptions import RedisError
 from requests import RequestException, Session

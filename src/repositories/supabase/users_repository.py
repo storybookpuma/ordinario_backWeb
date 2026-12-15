@@ -220,7 +220,7 @@ class SupabaseUsersRepository:
         if not ids:
             return users
         counts = self._social_counts(ids)
-        for user, user_id in zip(users, ids):
+        for user, user_id in zip(users, ids, strict=True):
             summary = counts.get(user_id) or {}
             user["followerCount"] = summary.get("followers", 0)
             user["followingCount"] = summary.get("following", 0)

@@ -1,5 +1,4 @@
 import hmac
-import os
 import re
 import secrets
 
@@ -10,13 +9,12 @@ from redis.exceptions import RedisError
 from requests import HTTPError, RequestException
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from ..utils.api import get_json_body, json_error, rate_limit
 from ..services.monthly_wrapped import wrapped_cache_prefix
+from ..utils.api import get_json_body, json_error, rate_limit
 from ..utils.cache import MOBILE_CACHE_VERSION, invalidate_user_session_caches
 
 bp = Blueprint("account_deletion", __name__, cli_group=None)
 DUMMY_HASH = generate_password_hash(secrets.token_urlsafe(32))
-AVATAR_BUCKET = os.getenv("SUPABASE_BUCKET_PROFILE_PICTURES", "profile-pictures")
 
 
 def delete_object(db, bucket, path):
@@ -48,11 +46,12 @@ def finish_cleanup(db, row):
     uid = str(row["user_id"])
     clear_account_views(uid)
     avatar = row.get("avatar") or ""
-    prefix = db.public_storage_url(AVATAR_BUCKET, "")
+    avatar_bucket = current_app.config["SUPABASE_BUCKET_PROFILE_PICTURES"]
+    prefix = db.public_storage_url(avatar_bucket, "")
     if avatar.startswith(prefix):
         path = avatar[len(prefix):]
         if re.fullmatch(r"user_[0-9a-f]{32}\.(png|jpe?g|gif|webp)", path, re.I):
-            delete_object(db, AVATAR_BUCKET, path)
+            delete_object(db, avatar_bucket, path)
     bucket = current_app.config["SPOTIFY_IMPORT_BUCKET"]
     while objects := db.list_storage(bucket, prefix=uid + "/"):
         for obj in objects:

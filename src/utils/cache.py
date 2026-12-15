@@ -1,10 +1,10 @@
 import json
 import logging
 import math
-import time
 import threading
-from datetime import datetime, date
+import time
 from collections.abc import Callable
+from datetime import date, datetime
 from uuid import uuid4
 
 from redis.exceptions import LockError, RedisError
@@ -243,7 +243,7 @@ class RedisCache:
         if not keys:
             return {}
         values = self.client.mget([self._key(key) for key in keys])
-        return {key: json.loads(value) for key, value in zip(keys, values) if value is not None}
+        return {key: json.loads(value) for key, value in zip(keys, values, strict=True) if value is not None}
 
     def set_many(self, values, ttl=None):
         if not values:
@@ -288,9 +288,9 @@ def create_cache(redis_url=None, default_ttl=300, require_redis=False):
     if redis_url:
         try:
             return RedisCache(redis_url, default_ttl=default_ttl)
-        except Exception:
+        except Exception as error:
             if require_redis:
-                raise RuntimeError("Redis is required for production cache and JWT revocation")
+                raise RuntimeError("Redis is required for production cache and JWT revocation") from error
             logger.exception("Redis cache unavailable; falling back to in-memory cache")
     if require_redis:
         raise RuntimeError("REDIS_URL is required for production cache and JWT revocation")

@@ -3,14 +3,18 @@ import os
 
 from flask import current_app, jsonify, request
 
-from ...services.music_catalog import get_spotify_app_token, is_incomplete_entity, resolve_music_entity
+from ...services.music_catalog import (
+    get_spotify_app_token,
+    is_incomplete_entity,
+    resolve_music_entity,
+)
 from ...spotify_integration import spotify_personal_features_enabled
 from ...utils.api import internal_error, json_error, rate_limit
 from ...utils.cache import invalidate_mobile_entity_public_cache, mobile_home_cache_key
 from ...utils.catalog_market import get_catalog_market
 from ...utils.jobs import create_queue, enqueue_job, stable_job_id
-from .home import build_mobile_home
 from ...utils.session import get_cache, get_repositories
+from .home import build_mobile_home
 
 
 def _backfill_authorized():

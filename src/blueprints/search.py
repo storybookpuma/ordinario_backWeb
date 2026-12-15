@@ -3,8 +3,13 @@ import logging
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
-from ..services.search import CatalogSearchUnavailable, normalize_search_query, search_catalog, search_profiles
 from ..services.catalog_limits import remaining_pause
+from ..services.search import (
+    CatalogSearchUnavailable,
+    normalize_search_query,
+    search_catalog,
+    search_profiles,
+)
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit, retry_error
 from ..utils.catalog_market import get_catalog_market
 from ..utils.session import get_basic_user, get_cache, get_repositories, get_session_user

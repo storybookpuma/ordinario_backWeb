@@ -1,14 +1,17 @@
-from .supabase.comments_repository import SupabaseCommentsRepository
 from .supabase.artist_releases_repository import SupabaseArtistReleasesRepository
+from .supabase.comments_repository import SupabaseCommentsRepository
 from .supabase.favorites_repository import SupabaseFavoritesRepository
-from .supabase.music_signals_repository import SupabaseMusicSignalsRepository
 from .supabase.music_entities_repository import SupabaseMusicEntitiesRepository
+from .supabase.music_signals_repository import SupabaseMusicSignalsRepository
 from .supabase.notifications_repository import SupabaseNotificationsRepository
 from .supabase.profile_journal_repository import SupabaseProfileJournalRepository
 from .supabase.ratings_repository import SupabaseRatingsRepository
 from .supabase.reviews_repository import SupabaseReviewsRepository
 from .supabase.spotify_profiles_repository import SupabaseSpotifyProfilesRepository
-from .supabase.spotify_sync_snapshots_repository import SupabaseSpotifySyncSnapshotsRepository, SupabaseSpotifyImportBatchesRepository
+from .supabase.spotify_sync_snapshots_repository import (
+    SupabaseSpotifyImportBatchesRepository,
+    SupabaseSpotifySyncSnapshotsRepository,
+)
 from .supabase.taste_profiles_repository import SupabaseTasteProfilesRepository
 from .supabase.users_repository import SupabaseUsersRepository
 from .supabase_client import create_supabase_client

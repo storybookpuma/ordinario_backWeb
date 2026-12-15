@@ -1,14 +1,13 @@
-from datetime import datetime, timedelta, timezone
 import re
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from ..utils.api import get_int_arg, get_json_body, get_string_field, json_error, rate_limit
-from ..utils.session import profile_hidden, get_basic_user, get_repositories
+from ..utils.session import get_basic_user, get_repositories, profile_hidden
 from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
-
 
 bp = Blueprint("profile_journal", __name__)
 KINDS = {"all", "review", "rating", "play"}

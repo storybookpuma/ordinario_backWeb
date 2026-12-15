@@ -2,13 +2,22 @@ import hmac
 import secrets
 from uuid import uuid4
 
-from flask import Blueprint, current_app, make_response, redirect, render_template, request, session, url_for
+from flask import (
+    Blueprint,
+    current_app,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from itsdangerous import BadData, URLSafeTimedSerializer
 from marshmallow import ValidationError, validate
 from requests import RequestException
 
-from .community_rules import RULES
 from ..utils.api import rate_limit
+from .community_rules import RULES
 
 bp = Blueprint("public_pages", __name__)
 PAGES = {

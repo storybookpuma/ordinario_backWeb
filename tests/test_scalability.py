@@ -1,6 +1,6 @@
 import importlib
-import os
 import io
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 

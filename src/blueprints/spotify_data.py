@@ -1,25 +1,30 @@
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from flask import Blueprint, jsonify, current_app, request
-from flask_jwt_extended import jwt_required, get_jwt_identity
 import logging
 import math
 import re
-import spotipy
 import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
 
+import spotipy
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
 from redis.exceptions import RedisError, WatchError
 from rq import Retry
 
-from ..spotify_integration import get_valid_spotify_token, spotify_personal_features_enabled
-from ..utils.timestamp_cursor import parse_timestamp_cursor
-from ..services.taste_wall import build_taste_wall_payload
-from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
-from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches, scoped_key
-from ..utils.jobs import SPOTIFY_IMPORT_QUEUE, create_queue, enqueue_job, fetch_job
-from ..utils.perf import now_ms, elapsed_ms, log_perf
 from ..services.spotify_import import import_spotify_history
 from ..services.taste_profile import recompute_taste_profile, safe_recompute_taste_profile
+from ..services.taste_wall import build_taste_wall_payload
+from ..spotify_integration import (
+    get_valid_spotify_token,
+    next_spotify_sync_at,
+    spotify_personal_features_enabled,
+)
+from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
+from ..utils.cache import invalidate_after_write, invalidate_spotify_view_caches, scoped_key
+from ..utils.dates import parse_datetime
+from ..utils.jobs import SPOTIFY_IMPORT_QUEUE, create_queue, enqueue_job, fetch_job
+from ..utils.perf import elapsed_ms, log_perf, now_ms
+from ..utils.timestamp_cursor import parse_timestamp_cursor
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("spotify_data", __name__)
@@ -77,29 +82,10 @@ def _remaining_sync_cooldown(cache, user_id):
     return max(0, math.ceil(until - datetime.now(timezone.utc).timestamp())) if until else 0
 
 
-def _parse_datetime(value):
-    if isinstance(value, datetime):
-        return value
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-
-def _next_sync_at(user):
-    last_sync = _parse_datetime(user.get("last_spotify_sync_at"))
-    if not last_sync:
-        return None
-    return last_sync + timedelta(hours=24)
-
-
 def _should_skip_spotify_sync(user, force=False):
     if force:
         return False
-    next_sync = _next_sync_at(user)
+    next_sync = next_spotify_sync_at(user)
     return bool(next_sync and datetime.now(timezone.utc) < next_sync)
 
 
@@ -174,7 +160,7 @@ def _persist_sync_page(repos, user_id, signal_type, entity_type, signals, streng
         if not track_id:
             continue
         if signal_type == "recent_play":
-            parsed = _parse_datetime(occurred_at)
+            parsed = parse_datetime(occurred_at)
             if not parsed or not re.search(r"(?:Z|[+-][0-9]{2}:[0-9]{2})$", str(occurred_at)):
                 continue
         repos.music_signals.upsert(
@@ -259,7 +245,7 @@ def perform_spotify_sync(repos, user_identity, cache=None, force=False):
         raise ValueError("Usuario no encontrado.")
 
     if _should_skip_spotify_sync(user, force=force):
-        next_sync = _next_sync_at(user)
+        next_sync = next_spotify_sync_at(user)
         return {
             "message": "Spotify sync skipped; recent sync is still fresh.",
             "skipped": True,
@@ -320,14 +306,17 @@ def perform_spotify_sync(repos, user_identity, cache=None, force=False):
                 _persist_sync_page(repos, user_id, signal_type, entity_type, records, strength, on_saved)
         section(name, sync_items)
 
-    section("profile", profile)
-    for time_range, strength in (("short_term", 0.82), ("medium_term", 0.72), ("long_term", 0.62)):
+    def sync_top_items(time_range, strength):
         items(f"top_tracks_{time_range}", "top_track", "song", strength,
               lambda: sp.current_user_top_tracks(limit=50, time_range=time_range),
               lambda item: (_track_payload(item), {"timeRange": time_range}, None))
         items(f"top_artists_{time_range}", "top_artist", "artist", strength,
               lambda: sp.current_user_top_artists(limit=50, time_range=time_range),
               lambda item: (_artist_payload(item), {"timeRange": time_range}, None))
+
+    section("profile", profile)
+    for time_range, strength in (("short_term", 0.82), ("medium_term", 0.72), ("long_term", 0.62)):
+        sync_top_items(time_range, strength)
 
     items("recently_played", "recent_play", "song", 0.25,
           lambda: sp.current_user_recently_played(limit=50),
@@ -347,7 +336,7 @@ def perform_spotify_sync(repos, user_identity, cache=None, force=False):
 
     count = sum(processed.values())
     failures = {key: outcome["code"] for key, outcome in outcomes.items() if outcome["status"] != "completed"}
-    previous_sync = _parse_datetime(user.get("last_spotify_sync_at"))
+    previous_sync = parse_datetime(user.get("last_spotify_sync_at"))
     last_sync_at = previous_sync.isoformat() if previous_sync else None
     if not failures:
         status = "completed"
@@ -409,7 +398,7 @@ def spotify_sync():
 
         force = request.args.get("force") == "true"
         if _should_skip_spotify_sync(user, force=force):
-            next_sync = _next_sync_at(user)
+            next_sync = next_spotify_sync_at(user)
             return jsonify({
                 "message": "Spotify sync skipped; recent sync is still fresh.",
                 "skipped": True,
@@ -649,7 +638,7 @@ def premium_taste_profile():
     profile = repos.taste_profiles.get_for_user(user["_id"])
     if not profile:
         profile = recompute_taste_profile(repos, user)
-    next_sync = _next_sync_at(user)
+    next_sync = next_spotify_sync_at(user)
     payload = {
         "isPlus": True,
         "profile": profile,

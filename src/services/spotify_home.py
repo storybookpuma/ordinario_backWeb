@@ -1,10 +1,9 @@
 import logging
 
 import spotipy
-
 from requests import RequestException
 
-from .catalog_limits import catalog_client, catalog_call, retry_seconds
+from .catalog_limits import catalog_call, catalog_client, retry_seconds
 from .music_catalog import spotify_image
 
 logger = logging.getLogger(__name__)

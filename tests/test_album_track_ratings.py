@@ -16,7 +16,7 @@ class AlbumTrackRatingsTests(unittest.TestCase):
         ids = [f"s{i}" for i in range(76)]
         self.assertEqual(repo.song_ratings_for_user(ids + ["s1", None], "u"), {"s1": 9, "s75": 6})
         self.assertEqual(client.select.call_count, 2)
-        for call, batch in zip(client.select.call_args_list, [ids[:75], ids[75:]]):
+        for call, batch in zip(client.select.call_args_list, [ids[:75], ids[75:]], strict=True):
             self.assertEqual(call.kwargs, dict(columns="entity_id,rating", user_id="u",
                                                entity_type="song", entity_id_in=",".join(batch)))
 

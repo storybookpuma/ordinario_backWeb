@@ -1,9 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from redis.exceptions import RedisError

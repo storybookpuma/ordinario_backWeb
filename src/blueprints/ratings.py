@@ -1,14 +1,14 @@
-from flask import Blueprint, jsonify, request, current_app
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from marshmallow import ValidationError
 import logging
 
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from marshmallow import ValidationError
 from redis.exceptions import RedisError
 
-from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
 from ..services.artist_highlights import credit_cached_vote
 from ..services.rating_effects import refresh_rating_views
 from ..spotify_integration import spotify_personal_features_enabled
+from ..utils.api import get_json_body, get_string_field, internal_error, json_error, rate_limit
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("ratings", __name__)

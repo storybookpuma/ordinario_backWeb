@@ -1,10 +1,14 @@
 from flask import Blueprint, current_app, jsonify
 from flask_jwt_extended import jwt_required
 
-from ..utils.api import get_json_body, get_string_field, json_error, rate_limit
-from ..utils.cache import invalidate_after_write, invalidate_groups, invalidate_mobile_entity_public_cache
-from ..utils.session import get_basic_user, get_repositories
 from ..services.posting import active_suspension
+from ..utils.api import get_json_body, get_string_field, json_error, rate_limit
+from ..utils.cache import (
+    invalidate_after_write,
+    invalidate_groups,
+    invalidate_mobile_entity_public_cache,
+)
+from ..utils.session import get_basic_user, get_repositories
 
 bp = Blueprint("moderation", __name__)
 HISTORY_FIELDS = "content_type,id,content_id,entity_type,status,created_at,resolved_at,decision_note"

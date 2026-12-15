@@ -1,9 +1,10 @@
-from flask import Blueprint, jsonify, current_app, request
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from marshmallow import ValidationError
 import logging
 
-from ..utils.api import get_int_arg, get_json_body, get_string_field, rate_limit, internal_error
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from marshmallow import ValidationError
+
+from ..utils.api import get_int_arg, get_json_body, get_string_field, internal_error, rate_limit
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("notifications", __name__)

@@ -1,6 +1,5 @@
 from cryptography.fernet import Fernet, InvalidToken
 
-
 TOKEN_PREFIX = "enc:"
 
 

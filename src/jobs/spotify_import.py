@@ -1,10 +1,11 @@
 def run_spotify_import_job(user_id, filename, storage_path, mode="replace"):
+    import logging
+
     from src.app import app
-    from src.spotify_integration import spotify_personal_features_enabled
     from src.services.spotify_import import import_spotify_history
     from src.services.taste_profile import safe_recompute_taste_profile
+    from src.spotify_integration import spotify_personal_features_enabled
     from src.utils.cache import invalidate_spotify_view_caches
-    import logging
 
     logger = logging.getLogger(__name__)
 

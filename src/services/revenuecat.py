@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 import requests
 
-from .entitlements import parse_datetime
+from ..utils.dates import parse_datetime
 
 
 class InvalidCustomerInfo(ValueError):

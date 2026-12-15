@@ -1,12 +1,11 @@
-from collections import Counter
-from datetime import datetime, timezone
-from io import BytesIO
 import json
 import sqlite3
 import zipfile
+from collections import Counter
+from datetime import datetime, timezone
+from io import BytesIO
 
 import ijson
-
 
 MAX_IMPORT_FILES = 40
 MAX_UNCOMPRESSED_BYTES = 220 * 1024 * 1024

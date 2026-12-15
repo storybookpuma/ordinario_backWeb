@@ -3,7 +3,6 @@
 from collections import Counter
 from datetime import datetime, timezone
 
-
 _ENTITY_TYPES = ("song", "album", "artist")
 _COLUMNS = "id,entity_type,entity_id,name,image,artist,created_at"
 

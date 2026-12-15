@@ -1,13 +1,13 @@
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from flask import current_app, jsonify
 from flask_jwt_extended import jwt_required
 
 from ...services.catalog_cards import enrich_saved_favorites
-from ...spotify_integration import spotify_personal_features_enabled
 from ...services.profile_counts import build_profile_counts
 from ...services.taste_wall import build_taste_wall_payload
+from ...spotify_integration import next_spotify_sync_at, spotify_personal_features_enabled
 from ...utils.api import internal_error, rate_limit
 from ...utils.cache import MOBILE_CACHE_VERSION
 from ...utils.catalog_market import get_catalog_market
@@ -15,23 +15,10 @@ from ...utils.perf import elapsed_ms, log_perf, now_ms
 from ...utils.session import get_basic_user, get_cache, get_repositories, get_session_user
 
 
-def _parse_datetime(value):
-    if isinstance(value, datetime):
-        return value
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-
 def _spotify_sync_state(user):
     if not spotify_personal_features_enabled():
         return {"lastSpotifySyncAt": None, "nextSpotifySyncAt": None, "canSyncNow": False}
-    last_sync = _parse_datetime(user.get("last_spotify_sync_at"))
-    next_sync = last_sync + timedelta(hours=24) if last_sync else None
+    next_sync = next_spotify_sync_at(user)
     is_connected = bool(user.get("spotify_refresh_token") or user.get("spotify_access_token"))
     can_sync_now = is_connected and (not next_sync or datetime.now(timezone.utc) >= next_sync)
     return {

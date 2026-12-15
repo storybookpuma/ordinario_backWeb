@@ -5,7 +5,6 @@ import time
 import requests
 from flask import g, has_request_context
 
-
 logger = logging.getLogger(__name__)
 
 

@@ -1,25 +1,16 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
-
+from heapq import nlargest, nsmallest
+from itertools import islice
 
 from flask import has_app_context
 
 from ..spotify_integration import spotify_personal_features_enabled
-
+from ..utils.dates import parse_datetime
 
 _EMPTY_TIME = datetime.min.replace(tzinfo=timezone.utc)
 _ENTITY_TYPES = {"song", "album", "artist"}
 _STATE_COLUMNS = "id,entity_type,entity_id,name,artist,created_at"
-
-
-def _parse_dt(value):
-    if not value:
-        return None
-    try:
-        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return None
 
 
 def _item_key(entity_type, entity_id):
@@ -32,7 +23,7 @@ def _row_key(row):
 
 def _newness(row):
     stamp = row.get("updated_at") or row.get("created_at") or row.get("occurred_at")
-    return (_parse_dt(stamp) or _EMPTY_TIME, str(row.get("id") or ""))
+    return (parse_datetime(stamp) or _EMPTY_TIME, str(row.get("id") or ""))
 
 
 def _current_rows(repository, user_id, columns):
@@ -175,12 +166,12 @@ def build_taste_profile(repos, user):
             weigh(item, strength, row)
 
     core_taste_items = []
-    for key, rows in sorted(user_items.items(), key=lambda pair: (max(map(_newness, pair[1])), pair[0]), reverse=True):
+    recent = nlargest(8, user_items.items(), key=lambda pair: (max(map(_newness, pair[1])), pair[0]))
+    for key, rows in recent:
         item = _preference_details(key, rows, spotify_items[key])
         core_taste_items.append({**item, "reason": "Appears in both SongBox intent and Spotify activity."})
-        if len(core_taste_items) >= 8:
-            break
-    unrated_obsessions = [item for key, item in import_track_map.items() if key not in rated_songs][:8]
+    unrated = (item for key, item in import_track_map.items() if key not in rated_songs)
+    unrated_obsessions = list(islice(unrated, 8))
 
     average_rating = round(sum(rating_values) / len(rating_values), 2) if rating_values else 0
     rating_bias = {
@@ -219,11 +210,14 @@ def build_taste_profile(repos, user):
         "lowRatedHeavyListens": [],
     }
 
+    def top_ten(scores):
+        return nsmallest(10, scores.items(), key=lambda item: (-item[1], item[0]))
+
     current_top_artists = [
         {"name": name, "score": round(score, 3)}
-        for name, score in sorted((current_artists or weighted_artists).items(), key=lambda item: (-item[1], item[0]))[:10]
+        for name, score in top_ten(current_artists or weighted_artists)
     ]
-    inferred_genres = [{"name": name, "count": count} for name, count in sorted(genre_counts.items(), key=lambda item: (-item[1], item[0]))[:10]]
+    inferred_genres = [{"name": name, "count": count} for name, count in top_ten(genre_counts)]
     insights = build_insights(historical_top_artists, current_top_artists, unrated_obsessions, core_taste_items, era_summary)
 
     return {

@@ -2,10 +2,10 @@ import importlib
 import os
 import time
 import unittest
-
-import requests
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import requests
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
@@ -184,7 +184,9 @@ class IdentityFlowTests(unittest.TestCase):
         users.update_by_id.assert_not_called()
 
     def test_notification_counts_and_updates_only_unread_rows(self):
-        from src.repositories.supabase.notifications_repository import SupabaseNotificationsRepository
+        from src.repositories.supabase.notifications_repository import (
+            SupabaseNotificationsRepository,
+        )
 
         client = MagicMock()
         client.count.return_value = 1

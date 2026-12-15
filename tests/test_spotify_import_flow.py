@@ -9,7 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from src.repositories.supabase.music_signals_repository import SupabaseMusicSignalsRepository
-from src.repositories.supabase.spotify_sync_snapshots_repository import SupabaseSpotifyImportBatchesRepository
+from src.repositories.supabase.spotify_sync_snapshots_repository import (
+    SupabaseSpotifyImportBatchesRepository,
+)
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
@@ -278,7 +280,8 @@ class ImportStatusTests(unittest.TestCase):
 
     def test_worker_downloads_stream_and_cleans_up(self):
         from src.jobs.spotify_import import run_spotify_import_job
-        from src.services import spotify_import as importer, taste_profile
+        from src.services import spotify_import as importer
+        from src.services import taste_profile
 
         self.storage.download_storage_stream.return_value = tempfile.SpooledTemporaryFile(max_size=100)
         self.storage.download_storage_stream.return_value.write(valid_play())

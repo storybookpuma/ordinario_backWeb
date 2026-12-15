@@ -4,7 +4,6 @@ from collections import Counter
 
 from ..utils.timestamp_cursor import encode_timestamp_cursor
 
-
 _ERAS = {"song": "Track diary era", "album": "Album mode", "artist": "Artist deep-dive era"}
 
 

@@ -8,8 +8,8 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from ..utils.api import get_int_arg, internal_error, json_error, rate_limit
-from ..utils.perf import elapsed_ms, log_perf, now_ms
 from ..utils.cache import scoped_key
+from ..utils.perf import elapsed_ms, log_perf, now_ms
 from ..utils.session import get_cache, get_repositories, get_session_user
 
 bp = Blueprint("activity", __name__)

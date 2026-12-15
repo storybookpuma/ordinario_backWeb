@@ -62,7 +62,7 @@ class RedisReadTests(unittest.TestCase):
         self.assertEqual(len(builds), 1)
 
     def test_session_lookup_checks_both_revocation_and_account_cutoff(self):
-        from src.app import create_app, check_if_token_revoked
+        from src.app import check_if_token_revoked, create_app
 
         app = create_app({"TESTING": True, "REDIS_URL": None}, repos=Mock(), cache=self.first)
         claims = {"sub": "viewer", "jti": "example", "iat": 10}

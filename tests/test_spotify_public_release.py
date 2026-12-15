@@ -75,8 +75,8 @@ class PrivacyControlsTests(unittest.TestCase):
         self.auth = {"Authorization": "Bearer " + token}
 
     def test_personal_flag_alone_cannot_enable_profiling(self):
-        from src.services.taste_profile import recompute_taste_profile
         from src.jobs.spotify_sync import run_spotify_sync_job
+        from src.services.taste_profile import recompute_taste_profile
         self.assertEqual(self.client.post("/spotify/sync", headers=self.auth).status_code, 403)
         with self.app.app_context():
             self.assertIsNone(recompute_taste_profile(self.repos, self.user))

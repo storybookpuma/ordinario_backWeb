@@ -9,7 +9,6 @@ from redis.exceptions import RedisError
 from ..utils.perf import log_perf
 from .community_ranking import build_community_ranking
 
-
 logger = logging.getLogger(__name__)
 HOME_PUBLIC_TTL = 30
 _RANKING_GENERATION = "home:public-ranking-generation:v1"

@@ -6,8 +6,7 @@ from flask import current_app
 from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyClientCredentials
 
-from .catalog_limits import catalog_client, catalog_call, catalog_pages
-
+from .catalog_limits import catalog_call, catalog_client, catalog_pages
 
 _app_credentials_lock = Lock()
 _app_credentials = None

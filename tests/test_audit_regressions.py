@@ -5,9 +5,9 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+from redis.exceptions import RedisError
 from requests import Timeout
 from spotipy.exceptions import SpotifyException
-from redis.exceptions import RedisError
 
 from src.repositories.supabase_client import SupabaseRestClient
 from src.services import search
@@ -40,6 +40,25 @@ class AuditRouteTests(unittest.TestCase):
         with self.app.app_context():
             self.headers = {"Authorization": f"Bearer {self.app_module.create_session_token('alice')}"}
         self.client = self.app.test_client()
+
+    def test_profile_upload_and_account_cleanup_use_the_same_configured_bucket(self):
+        from src.blueprints.account_deletion import finish_cleanup
+
+        storage = MagicMock()
+        storage.public_storage_url.side_effect = lambda bucket, key: f"https://example.invalid/public/{bucket}/{key}"
+        storage.list_storage.return_value = []
+        self.app.extensions["supabase"] = storage
+        self.app.config["SUPABASE_BUCKET_PROFILE_PICTURES"] = "test-avatars"
+        response = self.client.post(
+            "/update_profile_picture", headers=self.headers,
+            data={"profile_picture": (io.BytesIO(b"\x89PNG\r\n\x1a\n"), "test.png")},
+        )
+        self.assertEqual(response.status_code, 200)
+        bucket, key = storage.upload_storage.call_args.args[:2]
+        self.assertEqual(bucket, "test-avatars")
+        with self.app.app_context():
+            finish_cleanup(storage, {"user_id": "alice", "avatar": response.json["profile_picture"]})
+        storage.delete_storage.assert_called_once_with(bucket, key)
 
     def test_artist_fallback_limit_does_not_change_shared_cache_or_refetch_spotify(self):
         row = {"name": "Local artist", "image": "cover"}
@@ -84,7 +103,8 @@ class AuditRouteTests(unittest.TestCase):
             self.assertEqual(result.json["source"], "hybrid")
             self.assertEqual([call.kwargs["offset"] for call in provider.call_args_list], [6, 6])
             self.repos.music_entities.search.assert_called_with("song", "track", limit=3, offset=6)
-            self.repos.music_entities.insert_search_cards.assert_not_called()
+            self.repos.music_entities.insert_discovered_entities.assert_not_called()
+            self.repos.music_entities.upsert_many.assert_not_called()
 
     def test_empty_catalog_timeout_or_429_is_retryable_and_no_match_stays_empty(self):
         self.repos.music_entities.search.return_value = []
@@ -157,7 +177,10 @@ class AuditRouteTests(unittest.TestCase):
             self.assertEqual(provider.album.call_count, 2)
 
     def test_market_unavailable_track_keeps_detail_and_review_count_per_market(self):
-        from src.utils.cache import invalidate_mobile_entity_public_cache, mobile_entity_public_cache_key
+        from src.utils.cache import (
+            invalidate_mobile_entity_public_cache,
+            mobile_entity_public_cache_key,
+        )
 
         self.repos.ratings.summarize_entity.return_value = {}
         self.repos.ratings.find_user_rating.return_value = None
@@ -270,8 +293,8 @@ class AuditRouteTests(unittest.TestCase):
             for key in keys:
                 self.cache.set(key, "primed")
 
-            def recompute(*_args):
-                self.assertTrue(all(self.cache.get(key) == "primed" for key in keys))
+            def recompute(*_args, expected_keys=keys):
+                self.assertTrue(all(self.cache.get(key) == "primed" for key in expected_keys))
 
             with (
                 patch.object(spotify_data, "get_valid_spotify_token", return_value="synthetic"),

@@ -3,8 +3,8 @@
 import hashlib
 import json
 
-from .music_catalog import looks_like_raw_id
 from ..utils.cache import get_or_build, scoped_key
+from .music_catalog import looks_like_raw_id
 
 
 def cached_chart(repos, cache, entity_type, limit):

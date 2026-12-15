@@ -2,12 +2,12 @@ import importlib
 import io
 import operator
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from redis import Redis

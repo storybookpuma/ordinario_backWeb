@@ -11,7 +11,8 @@ from redis.exceptions import RedisError
 from requests import RequestException
 
 from ..utils.session import get_cache
-from .catalog_limits import catalog_client, BACKOFF_KEY as SPOTIFY_HOME_BACKOFF_KEY, catalog_call, retry_seconds
+from .catalog_limits import BACKOFF_KEY as SPOTIFY_HOME_BACKOFF_KEY
+from .catalog_limits import catalog_call, catalog_client, retry_seconds
 from .music_catalog import get_spotify_app_token
 from .spotify_home import spotify_album_card, spotify_artist_card
 

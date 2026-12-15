@@ -69,6 +69,26 @@ class TasteCurrentStateTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         return response.json["profile"]
 
+    def test_limits_preserve_tie_breaks_and_import_order_across_pages(self):
+        from src.services.taste_profile import build_taste_profile
+
+        ids = [f"track-{i:02}" for i in range(15)]
+        self.import_summary["topTracks"] = [{"spotifyId": key} for key in ids]
+        self.db.rows["favorites"] = [
+            self.row(i + 1, key, artist=key) for i, key in enumerate(ids)
+        ]
+        signals = [
+            {"entity_type": "song", "entity_id": key, "metadata": {"genres": [key]}}
+            for key in reversed(ids)
+        ]
+        self.music_signals.list_for_user.side_effect = [signals, []]
+        result = build_taste_profile(self.repos, self.viewer)
+        self.assertEqual([row["entityId"] for row in result["core_taste_items"]], ids[::-1][:8])
+        for field in ("current_top_artists", "inferred_genres"):
+            self.assertEqual([row["name"] for row in result[field]], ids[:10])
+        unrated = result["skip_listen_contrast"]["unratedObsessions"]
+        self.assertEqual([row["entityId"] for row in unrated], ids[:8])
+
     def test_current_ratings_favorites_and_reviews_override_action_history(self):
         self.db.rows["ratings"] = [
             self.row(1, "edited", rating=8, name="Current Track Name"),

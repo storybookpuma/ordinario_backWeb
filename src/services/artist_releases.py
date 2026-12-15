@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from flask import current_app
 
 from ..utils.jobs import create_queue, enqueue_job, stable_job_id
-from .catalog_limits import catalog_client, catalog_call, catalog_pages
+from .catalog_limits import catalog_call, catalog_client, catalog_pages
 from .music_catalog import is_displayable_card, spotify_image
 
 
@@ -198,10 +198,10 @@ def artist_releases_from_spotify(repos, artist_id, access_token, max_items=100):
         return [], []
     try:
         sp = catalog_client(access_token, timeout=3)
-        page = catalog_call(sp.artist_albums, artist_id, album_type="album,single", limit=50)
+        first_page = catalog_call(sp.artist_albums, artist_id, album_type="album,single", limit=50)
         releases = []
         seen = set()
-        for page in catalog_pages(sp, page, max_pages=8):
+        for page in catalog_pages(sp, first_page, max_pages=8):
             for album in page.get("items", []) or []:
                 card = _spotify_release_card(album)
                 if not card.get("id") or not is_displayable_card(card):

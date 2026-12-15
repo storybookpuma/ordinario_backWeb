@@ -1,44 +1,87 @@
-from flask import Blueprint, Flask, current_app, request, jsonify, redirect, g
-from werkzeug.local import LocalProxy
-from functools import lru_cache
-from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime, timezone, timedelta
-from flask_jwt_extended import JWTManager, create_access_token, get_jwt, get_jwt_identity, jwt_required
-from marshmallow import Schema, fields, ValidationError
-from dotenv import load_dotenv
-from redis.exceptions import RedisError
-from urllib.parse import urlencode
-import uuid
 import hashlib
 import hmac
+import logging
+import os
 import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from urllib.parse import urlencode
 
-load_dotenv()
-
-from .spotify_integration import create_spotify_oauth, get_spotify_redirect_uri, get_valid_spotify_token, spotify_personal_features_enabled
-from .repositories.factory import create_repositories
-from .utils.api import json_error, internal_error, get_json_body, get_string_field, get_int_arg, rate_limit, retry_error
-from .utils.perf import now_ms, elapsed_ms, log_perf
-from .utils.cache import (
-    CacheBuildBusy, RedisCache, create_cache, invalidate_spotify_view_caches,
-    invalidate_user_session_caches, scoped_key,
+import requests
+import spotipy
+from dotenv import load_dotenv
+from flask import Blueprint, Flask, current_app, g, jsonify, redirect, request
+from flask_cors import CORS
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    get_jwt,
+    get_jwt_identity,
+    jwt_required,
 )
-from .utils.session import get_basic_user, get_session_user, profile_hidden
-from .spotify_integration import parse_personal_features
-from .utils.catalog_market import get_catalog_market
+from marshmallow import Schema, ValidationError, fields
+from redis.exceptions import RedisError
+from werkzeug.local import LocalProxy
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from .blueprints import (
+    account_deletion,
+    activity,
+    billing,
+    comments,
+    community_rules,
+    favorites,
+    mobile,
+    moderation,
+    notifications,
+    password_recovery,
+    profile_journal,
+    public_pages,
+    ratings,
+    reviews,
+    search,
+    social,
+    spotify_data,
+    spotify_link,
+    videos,
+)
+from .repositories.factory import create_repositories
+from .security import encrypt_token
+from .serializers import serialize_current_user, serialize_public_profile
 from .services.catalog_cards import enrich_saved_favorites
 from .services.community_ranking import cached_chart, chart_filters, filtered_chart
+from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
 from .services.operations import dependency_status, operations_check
 from .services.profile_counts import build_profile_counts
 from .services.profile_metrics import compatibility_payload, unlocked_badges
-from .services.monthly_wrapped import build_monthly_wrapped, wrapped_cache_prefix
-from .serializers import serialize_current_user, serialize_public_profile
-from .security import encrypt_token
-from flask_cors import CORS
-import spotipy
-import requests
-import os
-import logging
+from .spotify_integration import (
+    create_spotify_oauth,
+    get_spotify_redirect_uri,
+    get_valid_spotify_token,
+    parse_personal_features,
+    spotify_personal_features_enabled,
+)
+from .utils.api import (
+    get_int_arg,
+    get_json_body,
+    get_string_field,
+    internal_error,
+    json_error,
+    rate_limit,
+    retry_error,
+)
+from .utils.cache import (
+    CacheBuildBusy,
+    RedisCache,
+    create_cache,
+    invalidate_spotify_view_caches,
+    invalidate_user_session_caches,
+    scoped_key,
+)
+from .utils.catalog_market import get_catalog_market
+from .utils.perf import elapsed_ms, log_perf, now_ms
+from .utils.session import get_basic_user, get_session_user, profile_hidden
 
 try:
     import sentry_sdk
@@ -46,6 +89,8 @@ try:
 except ImportError:  # pragma: no cover - optional in local dev
     sentry_sdk = None
     FlaskIntegration = None
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 core = Blueprint("core", __name__)
@@ -230,12 +275,6 @@ def invalidate_user_cache(email=None, user_id=None):
     invalidate_user_session_caches(cache, email=email, user_id=user_id)
     if user_id:
         cache.delete(f"profile_details:{user_id}")
-
-
-# Registrar blueprints
-from .blueprints import community_rules, moderation, account_deletion, password_recovery, activity, billing, comments, favorites, mobile, notifications, profile_journal, public_pages, ratings, reviews, search, social, spotify_data, spotify_link, videos
-
-
 
 
 # Validación de datos de usuario con Marshmallow
@@ -461,13 +500,12 @@ CONTENT_TYPE_MAP = {
     'gif': 'image/gif',
 }
 
-BUCKET_PROFILE_PICTURES = os.getenv("SUPABASE_BUCKET_PROFILE_PICTURES", "profile-pictures")
-
 
 @core.route('/update_profile_picture', methods=['POST'])
 @jwt_required()
 @rate_limit(20)
 def update_profile_picture():
+    avatar_bucket = current_app.config["SUPABASE_BUCKET_PROFILE_PICTURES"]
     if 'profile_picture' not in request.files:
         return jsonify({'message': 'No se encontró el archivo en la solicitud'}), 400
     file = request.files['profile_picture']
@@ -489,12 +527,12 @@ def update_profile_picture():
             if not has_valid_image_signature(extension, file_bytes):
                 return jsonify({'message': 'El archivo no parece ser una imagen válida.'}), 400
             supabase.upload_storage(
-                BUCKET_PROFILE_PICTURES,
+                avatar_bucket,
                 filename,
                 file_bytes,
                 content_type=CONTENT_TYPE_MAP.get(extension, "application/octet-stream"),
             )
-            public_url = supabase.public_storage_url(BUCKET_PROFILE_PICTURES, filename)
+            public_url = supabase.public_storage_url(avatar_bucket, filename)
         except Exception:
             logger.exception("Error al subir imagen a Supabase Storage")
             return internal_error("Error al subir la imagen.")
@@ -502,13 +540,13 @@ def update_profile_picture():
         user = users_repository.find_by_identity(user_identity)
         if user:
             old_picture_url = user.get('profile_picture')
-            if old_picture_url and BUCKET_PROFILE_PICTURES in old_picture_url:
+            if old_picture_url and avatar_bucket in old_picture_url:
                 try:
                     # Extract path after bucket name from public URL
                     # URL format: .../storage/v1/object/public/{bucket}/{path}
-                    old_path = old_picture_url.split(f"/public/{BUCKET_PROFILE_PICTURES}/", 1)[-1]
+                    old_path = old_picture_url.split(f"/public/{avatar_bucket}/", 1)[-1]
                     if old_path and old_path != old_picture_url:
-                        supabase.delete_storage(BUCKET_PROFILE_PICTURES, old_path)
+                        supabase.delete_storage(avatar_bucket, old_path)
                 except Exception:
                     logger.exception("Error al eliminar imagen anterior de Storage")
 

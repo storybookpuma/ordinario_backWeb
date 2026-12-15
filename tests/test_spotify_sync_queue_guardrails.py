@@ -1,8 +1,8 @@
-from concurrent.futures import ThreadPoolExecutor
 import importlib
 import os
-import uuid
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -62,8 +62,8 @@ class SpotifySyncQueueGuardrailTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("REDIS_TEST_URL"), "requires dedicated local test Redis")
     def test_ten_simultaneous_sync_requests_share_one_owned_job(self):
-        from rq import Queue
         from redis import Redis
+        from rq import Queue
 
         redis_url = os.environ["REDIS_TEST_URL"]
         connection = Redis.from_url(redis_url)

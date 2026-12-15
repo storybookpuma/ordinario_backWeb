@@ -1,31 +1,35 @@
+import hashlib
+import logging
 from datetime import datetime, timezone
-from flask import Blueprint, jsonify, current_app, request
-from flask_jwt_extended import jwt_required, get_jwt_identity
+
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import get_jwt_identity, jwt_required
 from marshmallow import ValidationError
 from requests import RequestException
-import logging
-import hashlib
 
-from .community_rules import has_accepted_rules, rules_required
+from ..serializers import serialize_public_comment
 from ..services.posting import check_text, posting_failure
-from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
+from ..spotify_integration import spotify_personal_features_enabled
 from ..utils.api import (
+    get_int_arg,
     get_json_body,
     get_string_field,
-    get_int_arg,
-    validate_entity_type,
-    rate_limit,
     internal_error,
     json_error,
+    rate_limit,
+    validate_entity_type,
 )
-from ..serializers import serialize_public_comment
-from ..spotify_integration import spotify_personal_features_enabled
 from ..utils.cache import (
-    invalidate_after_write, invalidate_groups, invalidate_mobile_entity_public_cache,
-    invalidate_user_home_caches, scoped_key,
+    invalidate_after_write,
+    invalidate_groups,
+    invalidate_mobile_entity_public_cache,
+    invalidate_user_home_caches,
+    scoped_key,
 )
+from ..utils.perf import elapsed_ms, log_perf, now_ms
 from ..utils.session import profile_hidden
-from ..utils.perf import now_ms, elapsed_ms, log_perf
+from ..utils.timestamp_cursor import encode_timestamp_cursor, parse_timestamp_cursor
+from .community_rules import has_accepted_rules, rules_required
 
 logger = logging.getLogger(__name__)
 

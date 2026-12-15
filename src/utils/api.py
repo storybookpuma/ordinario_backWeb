@@ -1,9 +1,10 @@
-from functools import wraps
-from flask import current_app, jsonify, request, g
-from flask_jwt_extended import get_jwt_identity
-from marshmallow import ValidationError
 import threading
 import time
+from functools import wraps
+
+from flask import current_app, g, jsonify, request
+from flask_jwt_extended import get_jwt_identity
+from marshmallow import ValidationError
 
 VALID_ENTITY_TYPES = {"profile", "song", "album", "artist"}
 RATE_LIMIT_WINDOW_SECONDS = 60

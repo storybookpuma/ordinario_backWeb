@@ -1,15 +1,14 @@
 import logging
 
 import spotipy
-from requests import RequestException
 from redis.exceptions import RedisError
+from requests import RequestException
 
 from ..serializers import serialize_public_profile
 from ..spotify_integration import get_valid_spotify_token
 from .catalog_cards import remember_catalog_cards
-from .catalog_limits import catalog_client, catalog_call
+from .catalog_limits import catalog_call, catalog_client
 from .music_catalog import get_spotify_app_token
-
 
 logger = logging.getLogger(__name__)
 

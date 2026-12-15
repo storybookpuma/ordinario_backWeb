@@ -1,8 +1,8 @@
 import importlib
 import os
 import unittest
-from unittest.mock import MagicMock, patch
 import uuid
+from unittest.mock import MagicMock, patch
 
 from redis import Redis
 from rq import Queue, SimpleWorker

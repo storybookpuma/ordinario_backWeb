@@ -10,7 +10,6 @@ from src.blueprints.community_rules import RULES_VERSION
 from src.repositories.supabase.comments_repository import SupabaseCommentsRepository
 from src.utils.timestamp_cursor import parse_timestamp_cursor
 
-
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")

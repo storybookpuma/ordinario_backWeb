@@ -1,16 +1,20 @@
-from flask import Blueprint, jsonify, current_app
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from marshmallow import ValidationError
 import logging
 
-from ..utils.api import get_json_body, get_string_field, rate_limit, internal_error, json_error
+from flask import Blueprint, current_app, jsonify
+from flask_jwt_extended import get_jwt_identity, jwt_required
+from marshmallow import ValidationError
+
+from ..jobs.taste_profile import enqueue_taste_profile_recompute
 from ..services.monthly_wrapped import wrapped_cache_prefix
 from ..spotify_integration import spotify_personal_features_enabled
+from ..utils.api import get_json_body, get_string_field, internal_error, json_error, rate_limit
 from ..utils.cache import (
-    entity_state_cache_key, invalidate_after_write, invalidate_groups,
-    invalidate_user_home_caches, invalidate_user_profile_caches,
+    entity_state_cache_key,
+    invalidate_after_write,
+    invalidate_groups,
+    invalidate_user_home_caches,
+    invalidate_user_profile_caches,
 )
-from ..utils.jobs import create_queue, enqueue_job, stable_job_id
 
 logger = logging.getLogger(__name__)
 bp = Blueprint("favorites", __name__)
@@ -35,30 +39,6 @@ def _invalidate_profile_caches(user_id, entity_type, entity_id):
     invalidate_user_profile_caches(cache, user_id)
     cache.delete(entity_state_cache_key(user_id, entity_type, entity_id))
     cache.delete(f"profile_details:{user_id}")
-
-
-def _enqueue_taste_profile_recompute(user):
-    user_id = str(user.get("_id") or user.get("id"))
-    user_email = user.get("email")
-    if not user_email:
-        return None
-    try:
-        queue = create_queue(current_app.config.get("REDIS_URL"), name="spotify")
-        if not queue:
-            return None
-        return enqueue_job(
-            queue,
-            "src.jobs.taste_profile.recompute_taste_profile_job",
-            user_email,
-            job_id=stable_job_id("taste-profile", user_id),
-            ttl=900,
-            result_ttl=900,
-            failure_ttl=86400,
-            retry_intervals=[60, 180, 600],
-        )
-    except Exception:
-        logger.warning("Taste profile recompute enqueue failed for favorite change", exc_info=True)
-        return None
 
 
 def _record_favorite_signal(repos, user_id, favorite):
@@ -94,7 +74,7 @@ def _refresh_after_change(user, entity_type, entity_id, changed):
         lambda: _invalidate_profile_caches(user["_id"], entity_type, entity_id),
     )
     if changed and spotify_personal_features_enabled():
-        _enqueue_taste_profile_recompute(user)
+        enqueue_taste_profile_recompute(current_app.config.get("REDIS_URL"), user)
 
 
 @bp.route("/add_favorite", methods=["POST"])

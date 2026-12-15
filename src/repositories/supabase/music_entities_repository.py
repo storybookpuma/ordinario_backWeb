@@ -57,9 +57,6 @@ class SupabaseMusicEntitiesRepository:
             raw_filters={"or": f"(name.ilike.{pattern},artist.ilike.{pattern})"},
         )
 
-    def insert_search_cards(self, payloads):
-        return self.insert_discovered_entities(payloads)
-
     def insert_discovered_entities(self, payloads):
         # Provider discovery rows have limited metadata; preserve the richer catalog.
         return self.client.upsert_many(

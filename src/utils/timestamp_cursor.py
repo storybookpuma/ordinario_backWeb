@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from uuid import UUID
 
-
 _PREFIX = "v2:"
 
 
