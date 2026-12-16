@@ -227,7 +227,7 @@ class MobileHomeRankingTests(unittest.TestCase):
             response = client.get("/mobile/home", headers=headers)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([album["id"] for album in response.json["moreAlbums"]], ["album-1"])
+        self.assertEqual(response.json["moreAlbums"], [])
         self.assertTrue(response.json["topRatedUnavailable"])
         self.assertEqual(response.json["topRated"], [])
         self.assertTrue(response.json["historyVerified"])

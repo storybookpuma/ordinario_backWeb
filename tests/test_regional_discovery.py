@@ -100,9 +100,18 @@ class RegionalDiscoveryTests(TestCase):
         self.assertEqual(response["albumSource"], "editorial_unavailable")
         self.assertEqual(response["albums"], [])
         self.assertEqual(response["artists"], [])
-        self.assertEqual(response["moreAlbums"], [album])
+        self.assertEqual(response["moreAlbums"], [])
         self.assertEqual(response["moreArtists"], [artist])
         self.assertEqual(_apply_regional_discovery(raw, None, "FR"), raw)
+
+    def test_explore_only_contains_remaining_regional_albums(self):
+        raw = {"albums": [{"id": "general"}], "moreAlbums": [{"id": "other"}],
+               "artists": [], "moreArtists": []}
+        albums = [{"id": str(i), "name": str(i), "image": f"https://example.invalid/{i}"} for i in range(8)]
+        editorial = {"artists": [{"id": "local"}], "recent": albums[:6], "albums": albums}
+        for market in ("ES", "MX"):
+            result = _apply_regional_discovery(raw, editorial, market)
+            self.assertEqual(result["moreAlbums"], albums[5:])
 
     def test_artists_and_discovery_albums_rotate_daily_while_recent_releases_stay_first(self):
         raw = {"albums": [], "artists": [], "moreAlbums": [], "moreArtists": []}

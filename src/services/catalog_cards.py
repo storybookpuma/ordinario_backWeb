@@ -138,7 +138,7 @@ def enrich_saved_favorites(favorites, repos, cache, market):
         if ids:
             try:
                 for start in range(0, len(ids), 100):
-                    rows = repos.music_entities.find_many(kind, ids[start:start + 100])
+                    rows = repos.music_entities.find_many(kind, ids[start:start + 100], display_only=True)
                     for row in rows:
                         local[(kind, row["spotify_id"])] = {
                             field: row.get(field) for field in ("name", "image", "artist")

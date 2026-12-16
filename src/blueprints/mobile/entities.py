@@ -10,7 +10,12 @@ from ...services.artist_releases import (
     artist_release_preview,
     enqueue_artist_release_refresh,
 )
-from ...services.catalog_cards import remember_catalog_cards
+from ...services.catalog_cards import (
+    ENTITY_TYPES,
+    SPOTIFY_ID,
+    enrich_saved_favorites,
+    remember_catalog_cards,
+)
 from ...services.catalog_limits import remaining_pause
 from ...services.music_catalog import (
     ensure_album_tracks,
@@ -33,6 +38,28 @@ from ...utils.cache import (
 from ...utils.catalog_market import get_catalog_market
 from ...utils.perf import elapsed_ms, log_perf, now_ms
 from ...utils.session import get_basic_user, get_cache, get_repositories
+
+
+@jwt_required()
+@rate_limit(60)
+def mobile_catalog_cards():
+    payload = request.get_json(silent=True)
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not 1 <= len(items) <= 12:
+        return jsonify(message="Se requieren entre 1 y 12 referencias."), 400
+    unique = {}
+    for item in items:
+        kind = item.get("entityType") if isinstance(item, dict) else None
+        key = item.get("entityId") if isinstance(item, dict) else None
+        if kind not in ENTITY_TYPES or not isinstance(key, str) or not SPOTIFY_ID.fullmatch(key):
+            return jsonify(message="Referencia de catálogo inválida."), 400
+        unique[kind, key] = {"entityType": kind, "entityId": key}
+    repos = get_repositories()
+    if not get_basic_user(repos):
+        return jsonify(message="Usuario no encontrado."), 404
+    cards = enrich_saved_favorites(list(unique.values()), repos, get_cache(), get_catalog_market())
+    fields = ("entityType", "entityId", "name", "image")
+    return jsonify(items=[{key: card.get(key) for key in fields} for card in cards])
 
 
 def _entity_state(repos, user, entity_type, entity_id):

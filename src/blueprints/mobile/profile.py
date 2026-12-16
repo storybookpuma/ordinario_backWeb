@@ -30,7 +30,7 @@ def _spotify_sync_state(user):
 
 def _build_mobile_profile_payload(repos, user):
     user_id = str(user["_id"])
-    favorites = repos.favorites.list_for_user(user)
+    favorites, total = repos.favorites.list_with_total(user)
     following_ids = (user.get("following") or [])[:12]
     following_users = repos.users.find_many_by_ids(following_ids) if following_ids else []
     try:
@@ -52,7 +52,7 @@ def _build_mobile_profile_payload(repos, user):
         "tasteWall": (build_taste_wall_payload(repos, user_id, profile_preview=True)
                       if spotify_personal_features_enabled() else None),
         "followingUsers": following_users,
-        "stats": build_profile_counts(repos, user_id),
+        "stats": build_profile_counts(repos, user_id, favorite_total=total),
         "sync": _spotify_sync_state(user),
     }
 

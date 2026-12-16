@@ -10,6 +10,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from redis.exceptions import RedisError
 
 from ...services.artist_releases import recent_cached_artist_releases
+from ...services.home_edition import home_edition
 from ...services.home_public_data import get_home_public_inputs
 from ...services.music_catalog import (
     entity_card,
@@ -510,7 +511,7 @@ def _apply_regional_discovery(payload, editorial, market, *, today=None):
             "artists": [],
             "albumSource": "editorial_unavailable",
             "releaseStatus": "unavailable",
-            "moreAlbums": _additional_cards([], [*payload["albums"], *payload["moreAlbums"]]),
+            "moreAlbums": [],
             "moreArtists": _additional_cards([], [*payload["artists"], *payload["moreArtists"]]),
         }
     if today is None:
@@ -527,7 +528,7 @@ def _apply_regional_discovery(payload, editorial, market, *, today=None):
         "albumSource": "editorial_releases" if recent else "editorial_catalog",
         "releaseStatus": "available",
         "artistSource": "editorial",
-        "moreAlbums": _additional_cards(featured, [*regional_albums, *payload["albums"], *payload["moreAlbums"]]),
+        "moreAlbums": _additional_cards(featured, [*recent, *regional_albums]),
         "moreArtists": _additional_cards(artists, [*payload["artists"], *payload["moreArtists"]]),
     }
 
@@ -564,7 +565,9 @@ def mobile_home():
     def home_response(payload):
         if payload.get("artistSource") == "market_releases":
             payload = _apply_regional_discovery(payload, read_regional_discovery(cache, market), market)
-        return jsonify({key: value for key, value in payload.items() if key != "_catalogMarket"}), 200
+        result = {key: value for key, value in payload.items() if key != "_catalogMarket"}
+        result["edition"] = home_edition(market)
+        return jsonify(result), 200
 
     def hit(payload, *, coalesced=False):
         log_perf("mobile_home", duration_ms=elapsed_ms(started), cache_hit=True,
@@ -597,6 +600,13 @@ def mobile_home():
                 current_app.logger.warning("Home cache coalescing temporarily unavailable", exc_info=True)
 
         payload, ttl = build_mobile_home(repos, user, get_jwt_identity())
+        try:
+            pending = repos.favorites.pending_for_user(user["_id"])
+            if isinstance(pending, list) and pending:
+                payload = {**payload, "pendingFavorites": pending}
+        except Exception:
+            current_app.logger.warning("Home pending favorites unavailable", exc_info=True)
+            ttl = min(ttl, 30)
 
         if cache_write_ok:
             try:

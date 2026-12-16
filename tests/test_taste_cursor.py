@@ -19,7 +19,7 @@ class TasteWallCursorTests(unittest.TestCase):
         self.repos.users.find_basic_by_identity.return_value = self.user
         self.repos.users.find_session_by_identity.return_value = self.user
         self.repos.users.social_counts_for.return_value = {"followers": 0, "following": 0}
-        self.repos.favorites.list_for_user.return_value = []
+        self.repos.favorites.list_with_total.return_value = ([], 0)
         self.repos.favorites.count_for_user.return_value = 0
         app_module = importlib.import_module("src.app")
         self.app = app_module.create_app({"TESTING": True}, repos=self.repos, cache=TimedCache())

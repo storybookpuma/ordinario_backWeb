@@ -35,7 +35,9 @@ class SavedFavoriteCardTests(TestCase):
         first = enrich_saved_favorites(self.items, self.repos, self.cache, "MX")
         self.assertEqual(sum(bool(item["image"]) for item in first), 2)
         self.assertEqual(client.album.call_count, 2)
-        self.repos.music_entities.find_many.assert_called_once_with("album", [item["entityId"] for item in self.items])
+        self.repos.music_entities.find_many.assert_called_once_with(
+            "album", [item["entityId"] for item in self.items], display_only=True,
+        )
         second = enrich_saved_favorites(self.items, self.repos, self.cache, "MX")
         self.assertTrue(all(item["image"] for item in second))
         third = enrich_saved_favorites(self.items, self.repos, self.cache, "MX")

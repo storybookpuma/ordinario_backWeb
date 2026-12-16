@@ -83,20 +83,21 @@ class CommunityReadModelTests(unittest.TestCase):
         self.repos.users.find_by_id.return_value = profile
         self.repos.users.find_by_username.return_value = profile
         self.repos.users.social_counts_for.return_value = {"followers": 430, "following": 1500}
-        self.repos.favorites.list_for_user.side_effect = lambda user, limit=None: [
+        self.repos.favorites.list_with_total.side_effect = lambda user, limit=None: ([
             {"entityId": str(i)} for i in range(25)
-        ][:limit]
+        ][:limit], 1030)
         self.repos.favorites.count_for_user.return_value = 1030
         self.repos.users.find_many_by_ids.return_value = []
         self.repos.music_signals.recent_for_user_cursor.return_value = []
         expected = {"followers": 430, "following": 1500, "favorites": 1030}
         public = self.client.get("/public_profile/example")
-        self.repos.favorites.list_for_user.assert_called_once_with(profile, limit=24)
+        self.repos.favorites.list_with_total.assert_called_once_with(profile, limit=24)
         details = self.client.get("/profile_details?profile_id=viewer", headers=self.headers)
         own = self.client.get("/mobile/profile/me", headers=self.headers)
         self.assertEqual((public.status_code, details.status_code, own.status_code), (200, 200, 200))
         self.assertEqual((public.json["counts"], details.json["counts"], own.json["stats"]), (expected,) * 3)
         self.assertEqual(len(public.json["favorites"]), 24)
+        self.repos.favorites.count_for_user.assert_not_called()
 
     def test_computed_similarity_persists_the_same_top_order(self):
         def favorite(n):

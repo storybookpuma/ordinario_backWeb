@@ -5,26 +5,40 @@ class SupabaseFavoritesRepository:
         self.client = client
 
     def list_for_user(self, user, *, limit=None):
-        if not user:
-            return []
+        return self.list_with_total(user, limit=limit)[0]
 
-        rows = self.client.select(
-            self.table, user_id=user["_id"], columns="entity_type,entity_id,name,image,artist",
-            order="created_at.desc,id.desc", limit=limit,
-        )
+    def list_with_total(self, user, *, limit=None):
+        if not user:
+            return [], 0
+        favorites, total = [], None
+        for rows, page_total in self.client.created_pages(
+            self.table, user_id=user["_id"], columns="id,created_at,entity_type,entity_id,name,image,artist",
+            limit=limit, count_first=True,
+        ):
+            total = page_total
+            favorites.extend(self._to_app_favorite(row) for row in rows)
+        if total is None and (limit is None or len(favorites) < limit):
+            total = len(favorites)
+        return favorites, total
+
+    def pending_for_user(self, user_id):
+        rows = self.client.rpc("songbox_pending_favorites", {"p_user_id": str(user_id)})
         return [self._to_app_favorite(row) for row in rows]
 
     def count_for_user(self, user_id):
         return self.client.count_exact(self.table, user_id=str(user_id))
 
     def list_for_users(self, user_ids):
-        ids = [str(user_id) for user_id in user_ids if user_id]
-        if not ids:
-            return {}
-        rows = self.client.select(self.table, user_id_in=",".join(ids), order="created_at.desc")
-        grouped = {user_id: [] for user_id in ids}
-        for row in rows:
-            grouped.setdefault(str(row.get("user_id")), []).append(self._to_app_favorite(row))
+        # Suggestions compare identities and counts only. Keep URL and payload bounded.
+        grouped = {str(user_id): [] for user_id in user_ids if user_id}
+        ids = list(grouped)
+        for start in range(0, len(ids), 50):
+            for rows, _ in self.client.created_pages(
+                self.table, user_id_in=",".join(ids[start:start + 50]),
+                columns="id,created_at,user_id,entity_type,entity_id",
+            ):
+                for row in rows:
+                    grouped[str(row["user_id"])].append(self._to_app_favorite(row))
         return grouped
 
     def exists(self, user, entity_type, entity_id):

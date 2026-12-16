@@ -9,6 +9,7 @@ from redis.exceptions import RedisError
 from requests import Timeout
 from spotipy.exceptions import SpotifyException
 
+from src.repositories.supabase.favorites_repository import SupabaseFavoritesRepository
 from src.repositories.supabase_client import SupabaseRestClient
 from src.services import search
 from src.utils.cache import MOBILE_CACHE_VERSION, TimedCache, mobile_home_cache_key
@@ -40,6 +41,56 @@ class AuditRouteTests(unittest.TestCase):
         with self.app.app_context():
             self.headers = {"Authorization": f"Bearer {self.app_module.create_session_token('alice')}"}
         self.client = self.app.test_client()
+
+    def test_weekly_excerpt_respects_blocks_and_omits_private_fields(self):
+        self.repos.users.blocked_user_ids.return_value = {"blocked"}
+        self.repos.comments.list_for_entity.return_value = [{
+            "_id": "review", "username": "sol", "user_id": "friend", "user_email": "private@example.invalid",
+            "comment_text": "Sol", "likes": 3, "liked_by": ["alice"],
+        }]
+        self.repos.ratings.summarize_entity.return_value = {"averageRating": 8.5, "ratingCount": 2}
+        path = "/album/fixture/comments?view=weekly"
+        result = self.client.get(path, headers=self.headers)
+        self.assertEqual(result.json, {"comments": [{"_id": "review", "username": "sol", "comment_text": "Sol"}],
+                                       "averageRating": 8.5, "ratingCount": 2})
+        self.repos.comments.list_for_entity.assert_called_once_with("album", "fixture", 0, 2, excluded_user_ids={"blocked"})
+        self.repos.comments.count_for_entity.assert_not_called()
+        self.repos.users.blocked_user_ids.return_value = {"blocked", "friend"}
+        self.repos.comments.list_for_entity.return_value = []
+        self.assertEqual(self.client.get(path, headers=self.headers).json["comments"], [])
+
+    def test_weekly_edition_and_pending_favorites_are_market_and_account_scoped(self):
+        from src.services.home_edition import home_edition
+
+        monday = datetime(2026, 12, 14).date()
+        week = home_edition("MX", monday)
+        self.assertEqual(week, home_edition("MX", monday.replace(day=20)))
+        self.assertNotEqual(week["record"], home_edition("MX", monday.replace(day=21))["record"])
+        self.assertNotEqual(week["scene"], home_edition("ES", monday)["scene"])
+        self.assertIsNone(home_edition("XX", monday))
+        item = {"entityId": "local", "entityType": "album", "name": "Sol", "image": "cover"}
+        self.repos.favorites.pending_for_user.return_value = [item]
+        with patch("src.blueprints.mobile.home.build_mobile_home", return_value=({"albums": [], "artists": []}, 180)):
+            for market in ("MX", "MX", "ES"):
+                response = self.client.get("/mobile/home", headers={**self.headers, "X-Catalog-Market": market})
+                self.assertEqual(response.json["edition"]["market"], market)
+                self.assertEqual(response.json["pendingFavorites"], [item])
+        self.assertEqual(self.repos.favorites.pending_for_user.call_count, 2)
+        self.repos.favorites.pending_for_user.assert_called_with("alice")
+
+    def test_catalog_batch_is_authenticated_bounded_and_only_returns_display_fields(self):
+        path = "/mobile/catalog/cards"
+        key = "a" * 22
+        item = {"entityType": "album", "entityId": key}
+        self.assertEqual(self.client.post(path, json={"items": [item]}).status_code, 401)
+        for items in ([], [item] * 13, [None], [{**item, "entityId": "bad"}], [{**item, "entityType": "user"}]):
+            self.assertEqual(self.client.post(path, headers=self.headers, json={"items": items}).status_code, 400)
+        lookup = self.repos.music_entities.find_many
+        lookup.return_value = [{"spotify_id": key, "name": "Sol", "image": "cover", "artist": "ignored"}]
+        response = self.client.post(path, headers=self.headers, json={"items": [{**item, "image": "fake"}, item]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {"items": [{**item, "name": "Sol", "image": "cover"}]})
+        lookup.assert_called_once_with("album", [key], display_only=True)
 
     def test_profile_upload_and_account_cleanup_use_the_same_configured_bucket(self):
         from src.blueprints.account_deletion import finish_cleanup
@@ -315,6 +366,37 @@ class AuditRouteTests(unittest.TestCase):
 
 
 class MonthlyTransportTests(unittest.TestCase):
+    def test_favorites_keep_ties_across_server_caps_and_batch_users(self):
+        client = SupabaseRestClient("http://127.0.0.1:1", "test-only")
+        repo = SupabaseFavoritesRepository(client)
+        rows = [{"id": str(i), "created_at": "2026-01-01T00:00:00Z", "user_id": "0",
+                 "entity_type": "song", "entity_id": str(i)} for i in range(1205, 0, -1)]
+
+        def select(table, *, limit, raw_filters, with_total, **kwargs):
+            cursor = int(raw_filters["or"].split("id.lt.")[1].rstrip(")")) if raw_filters else 1206
+            if "user_id_in" in kwargs:
+                owners = kwargs["user_id_in"].split(",")
+                self.assertLessEqual(len(owners), 50)
+                self.assertNotIn("image", kwargs["columns"])
+                if "0" not in owners:
+                    return []
+            page = [r for r in rows if int(r["id"]) < cursor][:min(137, limit)]
+            return (page, len(rows)) if with_total else page
+
+        client.select = MagicMock(side_effect=select)
+        actual = repo.list_for_user({"_id": "0"})
+        self.assertEqual([f["entityId"] for f in actual], [r["id"] for r in rows])
+        grouped = repo.list_for_users([str(i) for i in range(101)] + ["0"])
+        self.assertEqual(grouped["0"], actual)
+        self.assertEqual(grouped["100"], [])
+        client.select.reset_mock()
+        self.assertEqual(repo.list_with_total({"_id": "0"}, limit=24), (actual[:24], 1205))
+        client.select.assert_called_once()
+        rows[:] = rows[:5]
+        client.select.reset_mock()
+        self.assertEqual(repo.list_for_user({"_id": "0"}), actual[:5])
+        client.select.assert_called_once()
+
     def test_range_keyset_keeps_utc_bounds_and_id_tie_breaker_even_on_short_pages(self):
         client = SupabaseRestClient("http://127.0.0.1:1", "test-only")
         created = "2026-02-01T03:00:00+00:00"

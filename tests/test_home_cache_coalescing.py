@@ -67,7 +67,9 @@ class HomeCacheCoalescingTests(unittest.TestCase):
         ):
             result = self.get_home(app, "alice")
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json, {"source": "synthetic"})
+        self.assertEqual(result.json["edition"]["market"], "MX")
+        self.assertEqual(set(result.json), {"source", "edition"})
+        self.assertEqual(result.json["source"], "synthetic")
 
     @unittest.skipUnless(os.getenv("REDIS_TEST_URL"), "requires isolated Redis")
     def test_contender_can_fall_back_without_overwriting_owner_cache(self):
@@ -80,7 +82,9 @@ class HomeCacheCoalescingTests(unittest.TestCase):
             with patch.object(home, "build_mobile_home", return_value=({"source": "fallback"}, 60)):
                 result = self.get_home(app, "alice")
             self.assertEqual(result.status_code, 200)
-            self.assertEqual(result.json, {"source": "fallback"})
+            self.assertEqual(result.json["edition"]["market"], "MX")
+            self.assertEqual(set(result.json), {"source", "edition"})
+            self.assertEqual(result.json["source"], "fallback")
             self.assertIsNone(cache.get(key))
         finally:
             release()

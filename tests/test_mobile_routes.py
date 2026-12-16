@@ -20,6 +20,7 @@ class MobileRouteTests(unittest.TestCase):
         from src.repositories.supabase.ratings_repository import SupabaseRatingsRepository
 
         db = MagicMock()
+        self.repos.favorites.list_with_total.return_value = ([], 0)
         self.repos.ratings = SupabaseRatingsRepository(db)
         summary = {"distribution": {"9": 1200}, "favoriteRatings": {"album:record": 9}}
         db.rpc.side_effect = [summary, RuntimeError("missing migration")]
@@ -39,6 +40,7 @@ class MobileRouteTests(unittest.TestCase):
     def test_mobile_routes_keep_urls_methods_and_endpoint_names(self):
         expected = {
             ("mobile.mobile_home", "/mobile/home", "GET"),
+            ("mobile.mobile_catalog_cards", "/mobile/catalog/cards", "POST"),
             ("mobile.mobile_profile_me", "/mobile/profile/me", "GET"),
             ("mobile.mobile_entity", "/mobile/entity/<entity_type>/<entity_id>", "GET"),
             ("mobile.mobile_artist_highlights", "/mobile/entity/artist/<artist_id>/highlights", "GET"),

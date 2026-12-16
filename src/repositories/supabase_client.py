@@ -78,6 +78,8 @@ ALLOWED_RPCS = {
     "credit_rated_work",
     "songbox_artist_highlights",
     "songbox_profile_overlap",
+    "songbox_profile_ratings",
+    "songbox_pending_favorites",
     "songbox_badge_progress",
 }
 
@@ -99,7 +101,7 @@ class SupabaseRestClient:
         rows = self.select(table, limit=1, **filters)
         return rows[0] if rows else None
 
-    def select(self, table, limit=None, order=None, offset=None, columns=None, raw_filters=None, **filters):
+    def select(self, table, limit=None, order=None, offset=None, columns=None, raw_filters=None, with_total=False, **filters):
         self._validate_table(table)
         params = self._eq_filters(filters)
         if raw_filters:
@@ -115,12 +117,16 @@ class SupabaseRestClient:
 
         response = self.session.get(
             f"{self.base_url}/{table}",
-            headers=self.headers,
+            headers={**self.headers, "Prefer": "count=exact"} if with_total else self.headers,
             params=params,
             timeout=30,
         )
         response.raise_for_status()
-        return response.json()
+        rows = response.json()
+        if with_total:
+            total = response.headers.get("Content-Range", "").rsplit("/", 1)[-1]
+            return rows, int(total) if total.isdigit() else None
+        return rows
 
     def count_exact(self, table, *, columns="id", raw_filters=None, **filters):
         self._validate_table(table)
@@ -138,14 +144,32 @@ class SupabaseRestClient:
         if table not in ("ratings", "favorites"):
             raise ValueError("Unsupported table for monthly history")
         filters = {"and": f"(created_at.gte.{start.isoformat()},created_at.lt.{end.isoformat()})"}
-        while True:
+        for rows, _ in self.created_pages(
+            table, columns=columns, user_id=str(user_id), batch_size=batch_size, raw_filters=filters,
+        ):
+            yield from rows
+
+    def created_pages(self, table, *, columns, batch_size=500, limit=None, raw_filters=None,
+                      count_first=False, **criteria):
+        filters = dict(raw_filters or {})
+        total = None
+        while limit is None or limit > 0:
             rows = self.select(
-                table, user_id=str(user_id), columns=columns, limit=batch_size,
-                order="created_at.desc,id.desc", raw_filters=filters,
+                table, columns=columns, with_total=count_first, limit=batch_size if limit is None else min(batch_size, limit),
+                order="created_at.desc,id.desc", raw_filters=dict(filters), **criteria,
             )
+            if count_first:
+                rows, total = rows
+                count_first = False
+                if total is not None:
+                    limit = total if limit is None else min(total, limit)
             if not rows:
                 break
-            yield from rows
+            yield rows, total
+            if limit is not None:
+                limit -= len(rows)
+                if limit <= 0:
+                    break
             # Continue until empty, even if the server caps pages below batch_size.
             last = rows[-1]
             created, row_id = last["created_at"], last["id"]

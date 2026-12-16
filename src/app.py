@@ -696,13 +696,14 @@ def social_suggestions():
         current_favorites = get_user_favorites(current_user)
         current_favorite_keys = {favorite_key(item) for item in current_favorites if item.get("entityId")}
 
-        discovered_users = users_repository.discover_profiles(limit=100)
+        discovered_users = [
+            user for user in users_repository.discover_profiles(limit=100)
+            if str(user.get("_id") or user.get("id")) not in excluded_ids
+        ]
         favorites_by_user_id = favorites_repository.list_for_users([user.get("_id") or user.get("id") for user in discovered_users])
         candidates = []
         for user in discovered_users:
             candidate_id = str(user.get("_id") or user.get("id"))
-            if candidate_id in excluded_ids:
-                continue
             favorites = favorites_by_user_id.get(candidate_id, [])
             candidate_keys = {favorite_key(item) for item in favorites if item.get("entityId")}
             shared_count = len(current_favorite_keys & candidate_keys)
@@ -756,9 +757,9 @@ def get_profile_details():
             return jsonify({"message": "Perfil no encontrado"}), 404
 
         profile_data = serialize_public_profile(user, include_favorites=True)
-        profile_data["favorites"] = get_user_favorites(user)
+        profile_data["favorites"], total = favorites_repository.list_with_total(user)
         profile_data["comments_enabled"] = True
-        profile_data["counts"] = build_profile_counts(repositories, profile_id)
+        profile_data["counts"] = build_profile_counts(repositories, profile_id, favorite_total=total)
         current_app.extensions["cache"].set(cache_key, profile_data, ttl=120)
         return jsonify(profile_data), 200
     except Exception:
@@ -779,12 +780,12 @@ def public_profile(username):
         if not user or profile_hidden(repositories, user["_id"]):
             return jsonify({"message": "Perfil no encontrado"}), 404
 
-        favorites = favorites_repository.list_for_user(user, limit=24)
+        favorites, total = favorites_repository.list_with_total(user, limit=24)
         profile_data = serialize_public_profile(user)
         profile_data["favorites"] = enrich_saved_favorites(
             favorites, repositories, current_app.extensions["cache"], get_catalog_market(),
         )
-        profile_data["counts"] = build_profile_counts(repositories, user["_id"])
+        profile_data["counts"] = build_profile_counts(repositories, user["_id"], favorite_total=total)
         return jsonify(profile_data), 200
     except Exception:
         logger.exception("Error al cargar perfil público")

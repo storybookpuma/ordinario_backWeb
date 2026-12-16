@@ -314,8 +314,12 @@ def get_comments(entity_type, entity_id):
         block_key = _blocked_cache_key(blocked_user_ids)
         skip = (page - 1) * limit
         cache = current_app.extensions.get("cache")
+        preview = entity_type == "album" and request.args.get("view") == "weekly"
+        if preview:
+            limit, page, skip, cursor = 1, 1, 0, None
+        variant = "weekly" if preview else "v2"
         cache_key = scoped_key(cache, _comments_cache_prefix(entity_type, entity_obj_id),
-                               f"v2:user:{current_user['_id']}:blocked:{block_key}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}")
+                               f"{variant}:user:{current_user['_id']}:blocked:{block_key}:cursor:{cursor or 'first'}:page:{page}:limit:{limit}")
         cached = cache.get(cache_key) if cache else None
         if cached is not None:
             log_perf("comments_list", duration_ms=elapsed_ms(started), cache_hit=True, entity_type=entity_type)
@@ -325,6 +329,17 @@ def get_comments(entity_type, entity_id):
             comments_cursor = repos.comments.list_for_entity_cursor(entity_type, entity_obj_id, cursor=cursor, limit=limit + 1, excluded_user_ids=blocked_user_ids)
         else:
             comments_cursor = repos.comments.list_for_entity(entity_type, entity_obj_id, skip, limit + 1, excluded_user_ids=blocked_user_ids)
+        if preview:
+            summary = repos.ratings.summarize_entity(entity_type, entity_id)
+            payload = {
+                "comments": [{"_id": str(row["_id"]), "username": row.get("username"),
+                              "comment_text": row.get("comment_text")} for row in comments_cursor[:1]],
+                "averageRating": summary["averageRating"], "ratingCount": summary["ratingCount"],
+            }
+            if cache:
+                cache.set(cache_key, payload, ttl=60)
+            return jsonify(payload), 200
+
         has_more = len(comments_cursor) > limit
         comments_cursor = comments_cursor[:limit]
         next_cursor = encode_timestamp_cursor(comments_cursor[-1]["timestamp"], comments_cursor[-1]["_id"]) if has_more else None

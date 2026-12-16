@@ -27,11 +27,12 @@ class SupabaseMusicEntitiesRepository:
     def find(self, entity_type, spotify_id):
         return self.client.select_one(self.table, entity_type=entity_type, spotify_id=spotify_id)
 
-    def find_many(self, entity_type, spotify_ids):
+    def find_many(self, entity_type, spotify_ids, *, display_only=False):
         ids = [str(spotify_id) for spotify_id in spotify_ids if spotify_id]
         if not ids:
             return []
-        return self.client.select(self.table, entity_type=entity_type, spotify_id_in=",".join(ids))
+        columns = "spotify_id,name,image,artist" if display_only else None
+        return self.client.select(self.table, entity_type=entity_type, spotify_id_in=",".join(ids), columns=columns)
 
     def recent_by_type(self, entity_type, limit=20):
         return self.client.select(
